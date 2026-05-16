@@ -41,17 +41,13 @@ pub(super) fn compile_for_x86_com(
         .as_ref()
         .and_then(|p| ctx.native_modules.get(p))
         .or_else(|| ctx.native_modules.values().next())
-        .ok_or_else(|| anyhow!("x86 .com output requires a native TypeScript entry module"))?;
+        .ok_or_else(|| {
+            anyhow!("x86 raw binary output requires a native TypeScript entry module")
+        })?;
 
-    let mut asm = String::new();
-    asm.push_str(".code16\n");
-    asm.push_str(".intel_syntax noprefix\n");
-    asm.push_str(".global _start\n");
-    asm.push_str("_start:\n");
-    emit_x86_com_stmts(&mut asm, &module.init)?;
-    if !asm.contains("int 0x20") && !asm.contains("int 0x21") {
-        asm.push_str("  ret\n");
-    }
+    let mut backend = X86Raw16Backend::new();
+    backend.emit_stmts(&module.init)?;
+    let asm = backend.finish();
 
     let temp_dir = std::env::temp_dir().join(format!("perry_x86_com_{}", std::process::id()));
     fs::create_dir_all(&temp_dir)?;
@@ -106,64 +102,211 @@ pub(super) fn compile_for_x86_com(
     })
 }
 
-fn emit_x86_com_stmts(asm: &mut String, stmts: &[perry_hir::Stmt]) -> Result<()> {
-    for stmt in stmts {
+struct X86Raw16Backend {
+    asm: String,
+    data: Vec<String>,
+    locals: HashMap<perry_types::LocalId, String>,
+    next_label: usize,
+}
+
+impl X86Raw16Backend {
+    fn new() -> Self {
+        let mut asm = String::new();
+        asm.push_str(".code16\n");
+        asm.push_str(".intel_syntax noprefix\n");
+        asm.push_str(".global _start\n");
+        asm.push_str("_start:\n");
+        Self {
+            asm,
+            data: Vec::new(),
+            locals: HashMap::new(),
+            next_label: 0,
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if !self.asm.contains("int 0x20") && !self.asm.contains("int 0x21") {
+            self.asm.push_str("  ret\n");
+        }
+        if !self.data.is_empty() {
+            self.asm.push_str(".align 2\n");
+            for line in self.data {
+                self.asm.push_str(&line);
+            }
+        }
+        self.asm
+    }
+
+    fn label(&mut self, prefix: &str) -> String {
+        let label = format!(".L_{prefix}_{}", self.next_label);
+        self.next_label += 1;
+        label
+    }
+
+    fn local_label(&mut self, id: perry_types::LocalId) -> String {
+        if let Some(label) = self.locals.get(&id) {
+            return label.clone();
+        }
+        let label = format!("__perry_local_{id}");
+        self.locals.insert(id, label.clone());
+        self.data.push(format!("{label}: .word 0\n"));
+        label
+    }
+
+    fn emit_stmts(&mut self, stmts: &[perry_hir::Stmt]) -> Result<()> {
+        for stmt in stmts {
+            self.emit_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn emit_stmt(&mut self, stmt: &perry_hir::Stmt) -> Result<()> {
         match stmt {
-            perry_hir::Stmt::Expr(expr) => emit_x86_com_expr(asm, expr)?,
-            perry_hir::Stmt::Return(_) => asm.push_str("  ret\n"),
-            other => {
-                return Err(anyhow!(
-                    "x86 .com smoke output currently supports top-level x86Interrupt calls only; unsupported statement: {:?}",
-                    other
-                ))
+            perry_hir::Stmt::Let { id, init, .. } => {
+                let label = self.local_label(*id);
+                if let Some(init) = init {
+                    self.emit_expr_to_reg(init, "ax")?;
+                    self.asm
+                        .push_str(&format!("  mov WORD PTR [{label}], ax\n"));
+                }
+                Ok(())
             }
+            perry_hir::Stmt::Expr(expr) => {
+                self.emit_expr(expr)?;
+                Ok(())
+            }
+            perry_hir::Stmt::Return(_) => {
+                self.asm.push_str("  ret\n");
+                Ok(())
+            }
+            perry_hir::Stmt::For {
+                init,
+                condition,
+                update,
+                body,
+            } => {
+                if let Some(init) = init.as_deref() {
+                    self.emit_stmt(init)?;
+                }
+                let head = self.label("for_head");
+                let done = self.label("for_done");
+                self.asm.push_str(&format!("{head}:\n"));
+                if let Some(condition) = condition {
+                    self.emit_condition_jump_false(condition, &done)?;
+                }
+                self.emit_stmts(body)?;
+                if let Some(update) = update {
+                    self.emit_expr(update)?;
+                }
+                self.asm.push_str(&format!("  jmp {head}\n"));
+                self.asm.push_str(&format!("{done}:\n"));
+                Ok(())
+            }
+            other => Err(anyhow!(
+                "x86 raw 16-bit backend does not support statement yet: {:?}",
+                other
+            )),
         }
     }
-    Ok(())
-}
 
-fn emit_x86_com_expr(asm: &mut String, expr: &perry_hir::Expr) -> Result<()> {
-    match expr {
-        perry_hir::Expr::Void(inner) => emit_x86_com_expr(asm, inner),
-        perry_hir::Expr::X86Interrupt {
-            int_no,
-            ax,
-            bx,
-            cx,
-            dx,
-            si,
-            di,
-        } => {
-            let regs = [
-                ("ax", const_u16(ax)?),
-                ("bx", const_u16(bx)?),
-                ("cx", const_u16(cx)?),
-                ("dx", const_u16(dx)?),
-                ("si", const_u16(si)?),
-                ("di", const_u16(di)?),
-            ];
-            for (reg, value) in regs {
-                asm.push_str(&format!("  mov {reg}, 0x{value:04x}\n"));
+    fn emit_expr(&mut self, expr: &perry_hir::Expr) -> Result<()> {
+        match expr {
+            perry_hir::Expr::Void(inner) => self.emit_expr(inner),
+            perry_hir::Expr::X86Interrupt {
+                int_no,
+                ax,
+                bx,
+                cx,
+                dx,
+                si,
+                di,
+            } => {
+                for (reg, value) in [
+                    ("ax", ax.as_ref()),
+                    ("bx", bx.as_ref()),
+                    ("cx", cx.as_ref()),
+                    ("dx", dx.as_ref()),
+                    ("si", si.as_ref()),
+                    ("di", di.as_ref()),
+                ] {
+                    self.emit_expr_to_reg(value, reg)?;
+                }
+                self.asm.push_str(&format!("  int 0x{int_no:02x}\n"));
+                Ok(())
             }
-            asm.push_str(&format!("  int 0x{int_no:02x}\n"));
-            Ok(())
+            perry_hir::Expr::LocalSet(id, value) => {
+                let label = self.local_label(*id);
+                self.emit_expr_to_reg(value, "ax")?;
+                self.asm
+                    .push_str(&format!("  mov WORD PTR [{label}], ax\n"));
+                Ok(())
+            }
+            perry_hir::Expr::Update { id, op, .. } => {
+                let label = self.local_label(*id);
+                let instr = match op {
+                    perry_hir::UpdateOp::Increment => "inc",
+                    perry_hir::UpdateOp::Decrement => "dec",
+                };
+                self.asm
+                    .push_str(&format!("  {instr} WORD PTR [{label}]\n"));
+                Ok(())
+            }
+            other => Err(anyhow!(
+                "x86 raw 16-bit backend does not support expression yet: {:?}",
+                other
+            )),
         }
-        other => Err(anyhow!(
-            "x86 .com smoke output supports x86Interrupt(...) expressions only; unsupported expression: {:?}",
-            other
-        )),
     }
-}
 
-fn const_u16(expr: &perry_hir::Expr) -> Result<u16> {
-    match expr {
-        perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => Ok(*n as u16),
-        perry_hir::Expr::Number(n) if n.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(n) => {
-            Ok(*n as u16)
+    fn emit_expr_to_reg(&mut self, expr: &perry_hir::Expr, reg: &str) -> Result<()> {
+        match expr {
+            perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => {
+                self.asm
+                    .push_str(&format!("  mov {reg}, 0x{:04x}\n", *n as u16));
+                Ok(())
+            }
+            perry_hir::Expr::Number(n)
+                if n.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(n) =>
+            {
+                self.asm
+                    .push_str(&format!("  mov {reg}, 0x{:04x}\n", *n as u16));
+                Ok(())
+            }
+            perry_hir::Expr::LocalGet(id) => {
+                let label = self.local_label(*id);
+                self.asm
+                    .push_str(&format!("  mov {reg}, WORD PTR [{label}]\n"));
+                Ok(())
+            }
+            other => Err(anyhow!(
+                "x86 raw 16-bit backend requires a 16-bit value expression, got: {:?}",
+                other
+            )),
         }
-        _ => Err(anyhow!(
-            "x86 .com smoke output requires constant 16-bit register values"
-        )),
+    }
+
+    fn emit_condition_jump_false(&mut self, expr: &perry_hir::Expr, target: &str) -> Result<()> {
+        match expr {
+            perry_hir::Expr::Compare { op, left, right } => {
+                self.emit_expr_to_reg(left, "ax")?;
+                self.emit_expr_to_reg(right, "bx")?;
+                self.asm.push_str("  cmp ax, bx\n");
+                let jump = match op {
+                    perry_hir::CompareOp::Eq | perry_hir::CompareOp::LooseEq => "jne",
+                    perry_hir::CompareOp::Ne | perry_hir::CompareOp::LooseNe => "je",
+                    perry_hir::CompareOp::Lt => "jge",
+                    perry_hir::CompareOp::Le => "jg",
+                    perry_hir::CompareOp::Gt => "jle",
+                    perry_hir::CompareOp::Ge => "jl",
+                };
+                self.asm.push_str(&format!("  {jump} {target}\n"));
+                Ok(())
+            }
+            other => Err(anyhow!(
+                "x86 raw 16-bit backend supports compare conditions only, got: {:?}",
+                other
+            )),
+        }
     }
 }
 
