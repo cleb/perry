@@ -50,9 +50,9 @@ use resolve::{
 use strip_dedup::strip_duplicate_objects_from_lib;
 use targets::{
     apple_sdk_version, compile_for_android_widget, compile_for_ios_widget, compile_for_wasm,
-    compile_for_watchos_widget, compile_for_wearos_tile, compile_metallib_for_bundle,
-    find_visionos_swift_runtime, find_watchos_swift_runtime, generate_js_bundle,
-    lookup_bundle_id_from_toml,
+    compile_for_watchos_widget, compile_for_wearos_tile, compile_for_x86_com,
+    compile_metallib_for_bundle, find_visionos_swift_runtime, find_watchos_swift_runtime,
+    generate_js_bundle, lookup_bundle_id_from_toml,
 };
 
 /// Result of a successful compilation
@@ -205,7 +205,7 @@ pub struct CompileArgs {
     #[arg(long)]
     pub enable_wasm_runtime: bool,
 
-    /// Target platform: ios-simulator, ios, android, ios-widget, ios-widget-simulator (default: native host)
+    /// Target platform: ios-simulator, ios, android, x86-freestanding (default: native host)
     #[arg(long)]
     pub target: Option<String>,
 
@@ -721,8 +721,13 @@ fn rust_target_triple(target: Option<&str>) -> Option<&'static str> {
         Some("linux") => Some("x86_64-unknown-linux-gnu"),
         Some("windows") => Some("x86_64-pc-windows-msvc"),
         Some("macos") => Some("aarch64-apple-darwin"),
+        Some("x86") | Some("x86-freestanding") => Some("i386-unknown-none-elf"),
         _ => None,
     }
+}
+
+fn is_x86_freestanding_target(target: Option<&str>) -> bool {
+    matches!(target, Some("x86") | Some("x86-freestanding"))
 }
 
 /// Emit the ArkTS shim next to the compiled `.so` for HarmonyOS targets.
@@ -1370,6 +1375,16 @@ pub fn run_with_parse_cache(
     }
     if args.target.as_deref() == Some("wearos-tile") {
         return compile_for_wearos_tile(&ctx, &args, format);
+    }
+    if is_x86_freestanding_target(args.target.as_deref())
+        && args
+            .output
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            == Some("com")
+    {
+        return compile_for_x86_com(&ctx, &args, format);
     }
 
     // Transform JS imports + fix local native instances (parallel,
@@ -4762,6 +4777,7 @@ pub fn run_with_parse_cache(
                 namespace_node_submodules,
                 namespace_member_prefixes,
                 emit_ir_only: bitcode_link,
+                freestanding: is_x86_freestanding_target(target.as_deref()),
                 namespace_imports,
                 imported_classes,
                 imported_enums,
@@ -5104,7 +5120,8 @@ pub fn run_with_parse_cache(
     //
     // The legacy `--minimal-stdlib` flag is now a no-op alias for
     // backward compat — auto-mode already does what it used to and more.
-    let optimized_libs: OptimizedLibs = if args.no_auto_optimize {
+    let target_is_x86_freestanding = is_x86_freestanding_target(target.as_deref());
+    let optimized_libs: OptimizedLibs = if args.no_auto_optimize || target_is_x86_freestanding {
         OptimizedLibs::empty()
     } else {
         build_optimized_libs(&ctx, target.as_deref(), &compiled_features, format, verbose)
@@ -5121,10 +5138,14 @@ pub fn run_with_parse_cache(
         let mut defined_syms: HashSet<String> = HashSet::new();
         // Prefer the auto-built runtime so the symbol-stub scan and the
         // final link see the same artifact (panic mode + feature set).
-        let runtime_lib_path = optimized_libs
-            .runtime
-            .clone()
-            .or_else(|| find_runtime_library(target.as_deref()).ok());
+        let runtime_lib_path = if target_is_x86_freestanding {
+            None
+        } else {
+            optimized_libs
+                .runtime
+                .clone()
+                .or_else(|| find_runtime_library(target.as_deref()).ok())
+        };
         let stdlib_lib_path = stdlib_lib_resolved.clone();
         // Check if jsruntime will be used - if so, don't generate stubs for its symbols
         let use_jsruntime = ctx.needs_js_runtime || args.enable_js_runtime;
@@ -5435,6 +5456,8 @@ pub fn run_with_parse_cache(
             // shipping shape. `lib` prefix matches the dlopen name used by
             // the generated ArkTS shim (`import entry from 'libapp.so'`).
             PathBuf::from(format!("lib{}.so", stem))
+        } else if target_is_x86_freestanding {
+            PathBuf::from(format!("{}.elf", stem))
         } else if matches!(target.as_deref(), Some("windows"))
             || (target.is_none() && cfg!(target_os = "windows"))
         {
@@ -5601,7 +5624,9 @@ pub fn run_with_parse_cache(
     // prefer the auto-mode rebuild (which may be panic=abort) over the
     // prebuilt one. Auto-mode never enables panic=abort when geisterhand
     // is on, so the geisterhand path always uses the prebuilt variant.
-    let runtime_lib = if ctx.needs_geisterhand {
+    let runtime_lib = if target_is_x86_freestanding {
+        PathBuf::new()
+    } else if ctx.needs_geisterhand {
         if let Some(gh_rt) = find_geisterhand_runtime(target.as_deref()) {
             gh_rt
         } else {
@@ -5624,6 +5649,7 @@ pub fn run_with_parse_cache(
         && !is_harmonyos
         && !is_watchos
         && !is_tvos
+        && !target_is_x86_freestanding
         && (ctx.needs_js_runtime || args.enable_js_runtime)
     {
         match find_jsruntime_library(target.as_deref()) {
@@ -5654,7 +5680,9 @@ pub fn run_with_parse_cache(
     // a hard error when codegen detected `WebAssembly.*` usage, otherwise the
     // flag-only case silently degrades to None (the user will hit a link
     // error on first use, with the symbol name as the breadcrumb).
-    let wasm_host_lib = if ctx.needs_wasm_runtime || args.enable_wasm_runtime {
+    let wasm_host_lib = if !target_is_x86_freestanding
+        && (ctx.needs_wasm_runtime || args.enable_wasm_runtime)
+    {
         match find_wasm_host_library(target.as_deref()) {
             Some(lib) => {
                 if let OutputFormat::Text = format {
@@ -7093,6 +7121,7 @@ pub fn run_with_parse_cache(
         && !is_tvos
         && !is_watchos
         && !is_harmonyos
+        && !target_is_x86_freestanding
         && target.as_deref() != Some("android")
         && std::env::var("PERRY_DEBUG_SYMBOLS").is_err()
     {
@@ -7146,7 +7175,7 @@ pub fn run_with_parse_cache(
 
 #[cfg(test)]
 mod windows_link_tests {
-    use super::windows_pe_subsystem_flag;
+    use super::{is_x86_freestanding_target, rust_target_triple, windows_pe_subsystem_flag};
 
     // Regression guard for issue #120: without an explicit subsystem flag the
     // MSVC linker historically defaulted to WINDOWS (2), silently detaching
@@ -7196,6 +7225,21 @@ mod windows_link_tests {
     fn unknown_min_windows_falls_through_to_default() {
         assert_eq!(windows_pe_subsystem_flag(false, "11"), "/SUBSYSTEM:CONSOLE");
         assert_eq!(windows_pe_subsystem_flag(true, ""), "/SUBSYSTEM:WINDOWS");
+    }
+
+    #[test]
+    fn x86_freestanding_target_maps_to_bare_metal_triple() {
+        assert_eq!(
+            rust_target_triple(Some("x86-freestanding")),
+            Some("i386-unknown-none-elf")
+        );
+        assert_eq!(
+            rust_target_triple(Some("x86")),
+            Some("i386-unknown-none-elf")
+        );
+        assert!(is_x86_freestanding_target(Some("x86-freestanding")));
+        assert!(is_x86_freestanding_target(Some("x86")));
+        assert!(!is_x86_freestanding_target(Some("linux")));
     }
 }
 

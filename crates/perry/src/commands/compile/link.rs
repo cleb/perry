@@ -67,6 +67,7 @@ pub(super) fn build_and_run_link(
     let is_harmonyos = matches!(target, Some("harmonyos") | Some("harmonyos-simulator"));
     let is_linux =
         matches!(target, Some("linux")) || (target.is_none() && cfg!(target_os = "linux"));
+    let is_x86_freestanding = matches!(target, Some("x86") | Some("x86-freestanding"));
     let is_windows =
         matches!(target, Some("windows")) || (target.is_none() && cfg!(target_os = "windows"));
     let is_cross_windows = is_windows && !cfg!(target_os = "windows");
@@ -531,6 +532,22 @@ pub(super) fn build_and_run_link(
             .arg("-Wl,-Bsymbolic")
             .arg("-Wl,--warn-unresolved-symbols");
         c
+    } else if is_x86_freestanding {
+        let linker = std::env::var_os("PERRY_X86_LD")
+            .map(PathBuf::from)
+            .or_else(|| find_llvm_tool("ld.lld"))
+            .unwrap_or_else(|| PathBuf::from("ld.lld"));
+        let mut c = Command::new(linker);
+        c.arg("-m")
+            .arg("elf_i386")
+            .arg("-nostdlib")
+            .arg("-e")
+            .arg("main")
+            .arg("--gc-sections");
+        if let Ok(script) = std::env::var("PERRY_X86_LINKER_SCRIPT") {
+            c.arg("-T").arg(script);
+        }
+        c
     } else if is_linux {
         // Linux target: when running on Linux natively, just use "cc".
         // When cross-compiling from macOS, use clang + ld.lld + a glibc
@@ -809,7 +826,10 @@ pub(super) fn build_and_run_link(
     // calls for every class method/getter during vtable registration. These
     // serve as linker roots that keep dynamically-dispatched methods alive.
     if !is_windows {
-        if is_android || is_linux || is_harmonyos {
+        if is_x86_freestanding {
+            // ld.lld is invoked directly above and already received
+            // `--gc-sections`.
+        } else if is_android || is_linux || is_harmonyos {
             cmd.arg("-Wl,--gc-sections");
         } else if is_cross_ios || is_cross_visionos || is_cross_macos || is_cross_tvos {
             // ld64.lld called directly — no -Wl, prefix needed
@@ -846,9 +866,10 @@ pub(super) fn build_and_run_link(
     // symbols (alloc, std::thread_local, etc.). The .a archive provides those
     // as a fallback — the linker only pulls object files from the .a that
     // resolve still-undefined symbols (first-definition-wins on macOS).
-    let skip_runtime = (is_android || is_watchos || is_visionos)
-        && (ctx.needs_ui || is_watchos)
-        && find_ui_library(target).is_some();
+    let skip_runtime = is_x86_freestanding
+        || ((is_android || is_watchos || is_visionos)
+            && (ctx.needs_ui || is_watchos)
+            && find_ui_library(target).is_some());
     if !skip_runtime {
         if let Some(ref jsruntime) = jsruntime_lib {
             // Issue #257: when user code only references V8 FFIs that have stubs in
@@ -945,6 +966,8 @@ pub(super) fn build_and_run_link(
             cmd.arg("dbghelp.lib");
             cmd.arg("msvcprt.lib"); // C++ runtime for exception_ptr
         }
+    } else if is_x86_freestanding {
+        cmd.arg("-o").arg(exe_path);
     } else {
         cmd.arg("-o").arg(exe_path).arg("-lc");
     }

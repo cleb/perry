@@ -6047,6 +6047,34 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                     });
                 }
 
+                if func_name == "x86Interrupt" {
+                    if args.len() != 7 {
+                        return Err(anyhow::anyhow!(
+                            "x86Interrupt expects 7 arguments: intNo, ax, bx, cx, dx, si, di"
+                        ));
+                    }
+                    let int_no = match &args[0] {
+                        Expr::Integer(n) if (0..=255).contains(n) => *n as u8,
+                        Expr::Number(n) if n.fract() == 0.0 && (0.0..=255.0).contains(n) => {
+                            *n as u8
+                        }
+                        _ => {
+                            return Err(anyhow::anyhow!(
+                                "x86Interrupt's interrupt number must be a 0..255 integer literal"
+                            ))
+                        }
+                    };
+                    return Ok(Expr::X86Interrupt {
+                        int_no,
+                        ax: Box::new(args[1].clone()),
+                        bx: Box::new(args[2].clone()),
+                        cx: Box::new(args[3].clone()),
+                        dx: Box::new(args[4].clone()),
+                        si: Box::new(args[5].clone()),
+                        di: Box::new(args[6].clone()),
+                    });
+                }
+
                 // Check if this is a call on a default import from a native module
                 // e.g., Fastify() where import Fastify from 'fastify'
                 if let Some((module_name, None)) = ctx.lookup_native_module(func_name) {

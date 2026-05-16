@@ -156,6 +156,12 @@ pub fn compile_ll_to_object(ll_text: &str, target_triple: Option<&str>) -> Resul
         .map(|s| s.to_string())
         .unwrap_or_else(crate::codegen::default_target_triple);
     cmd.arg("-target").arg(&effective_triple);
+    if matches!(
+        effective_triple.as_str(),
+        "i386-unknown-none-elf" | "i686-unknown-none-elf"
+    ) {
+        cmd.arg("-ffreestanding").arg("-fno-builtin");
+    }
 
     log::debug!("perry-codegen: {:?}", cmd);
     let output = cmd
@@ -717,6 +723,18 @@ mod tests {
             hint
         );
         assert!(hint.contains("arm64-apple-macosx15.0.0"));
+    }
+
+    #[test]
+    fn resolves_x86_freestanding_target_aliases() {
+        assert_eq!(
+            crate::resolve_target_triple("x86").as_deref(),
+            Some("i386-unknown-none-elf")
+        );
+        assert_eq!(
+            crate::resolve_target_triple("x86-freestanding").as_deref(),
+            Some("i386-unknown-none-elf")
+        );
     }
 
     #[test]

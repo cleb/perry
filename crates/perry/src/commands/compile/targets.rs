@@ -23,6 +23,150 @@ use crate::OutputFormat;
 
 use super::{CompilationContext, CompileArgs, CompileResult};
 
+pub(super) fn compile_for_x86_com(
+    ctx: &CompilationContext,
+    args: &CompileArgs,
+    format: OutputFormat,
+) -> Result<CompileResult> {
+    let output_path = args.output.clone().unwrap_or_else(|| {
+        let stem = args
+            .input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("out");
+        PathBuf::from(format!("{stem}.com"))
+    });
+    let module = ctx
+        .entry_canonical
+        .as_ref()
+        .and_then(|p| ctx.native_modules.get(p))
+        .or_else(|| ctx.native_modules.values().next())
+        .ok_or_else(|| anyhow!("x86 .com output requires a native TypeScript entry module"))?;
+
+    let mut asm = String::new();
+    asm.push_str(".code16\n");
+    asm.push_str(".intel_syntax noprefix\n");
+    asm.push_str(".global _start\n");
+    asm.push_str("_start:\n");
+    emit_x86_com_stmts(&mut asm, &module.init)?;
+    if !asm.contains("int 0x20") && !asm.contains("int 0x21") {
+        asm.push_str("  ret\n");
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!("perry_x86_com_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir)?;
+    let asm_path = temp_dir.join("program.s");
+    let obj_path = temp_dir.join("program.o");
+    fs::write(&asm_path, asm)?;
+
+    let as_status = Command::new("as")
+        .arg("--32")
+        .arg(&asm_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .map_err(|e| anyhow!("failed to invoke `as --32`: {e}"))?;
+    if !as_status.success() {
+        return Err(anyhow!(
+            "`as --32` failed while building {}",
+            output_path.display()
+        ));
+    }
+
+    let ld_status = Command::new("ld")
+        .args(["-m", "elf_i386", "-Ttext", "0x100", "--oformat", "binary"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&output_path)
+        .status()
+        .map_err(|e| anyhow!("failed to invoke `ld -m elf_i386`: {e}"))?;
+    if !ld_status.success() {
+        return Err(anyhow!(
+            "`ld -m elf_i386` failed while building {}",
+            output_path.display()
+        ));
+    }
+
+    if !args.keep_intermediates {
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+    match format {
+        OutputFormat::Text => println!("Wrote x86 raw binary: {}", output_path.display()),
+        OutputFormat::Json => println!(
+            "{{\"output\":\"{}\",\"target\":\"x86-freestanding\"}}",
+            output_path.display()
+        ),
+    }
+    Ok(CompileResult {
+        output_path,
+        target: "x86-freestanding".to_string(),
+        bundle_id: None,
+        is_dylib: false,
+        codegen_cache_stats: None,
+    })
+}
+
+fn emit_x86_com_stmts(asm: &mut String, stmts: &[perry_hir::Stmt]) -> Result<()> {
+    for stmt in stmts {
+        match stmt {
+            perry_hir::Stmt::Expr(expr) => emit_x86_com_expr(asm, expr)?,
+            perry_hir::Stmt::Return(_) => asm.push_str("  ret\n"),
+            other => {
+                return Err(anyhow!(
+                    "x86 .com smoke output currently supports top-level x86Interrupt calls only; unsupported statement: {:?}",
+                    other
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_x86_com_expr(asm: &mut String, expr: &perry_hir::Expr) -> Result<()> {
+    match expr {
+        perry_hir::Expr::Void(inner) => emit_x86_com_expr(asm, inner),
+        perry_hir::Expr::X86Interrupt {
+            int_no,
+            ax,
+            bx,
+            cx,
+            dx,
+            si,
+            di,
+        } => {
+            let regs = [
+                ("ax", const_u16(ax)?),
+                ("bx", const_u16(bx)?),
+                ("cx", const_u16(cx)?),
+                ("dx", const_u16(dx)?),
+                ("si", const_u16(si)?),
+                ("di", const_u16(di)?),
+            ];
+            for (reg, value) in regs {
+                asm.push_str(&format!("  mov {reg}, 0x{value:04x}\n"));
+            }
+            asm.push_str(&format!("  int 0x{int_no:02x}\n"));
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "x86 .com smoke output supports x86Interrupt(...) expressions only; unsupported expression: {:?}",
+            other
+        )),
+    }
+}
+
+fn const_u16(expr: &perry_hir::Expr) -> Result<u16> {
+    match expr {
+        perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => Ok(*n as u16),
+        perry_hir::Expr::Number(n) if n.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(n) => {
+            Ok(*n as u16)
+        }
+        _ => Err(anyhow!(
+            "x86 .com smoke output requires constant 16-bit register values"
+        )),
+    }
+}
+
 pub(super) fn generate_js_bundle(ctx: &CompilationContext, output_dir: &Path) -> Result<PathBuf> {
     let bundle_path = output_dir.join("__perry_js_bundle.js");
 

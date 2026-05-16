@@ -962,6 +962,19 @@ pub enum Expr {
         args: Vec<Expr>,
     },
 
+    /// Freestanding x86 software interrupt. Arguments are 16-bit register
+    /// inputs in AX, BX, CX, DX, SI, DI order. The interrupt number must be
+    /// a compile-time integer literal for LLVM inline-asm emission.
+    X86Interrupt {
+        int_no: u8,
+        ax: Box<Expr>,
+        bx: Box<Expr>,
+        cx: Box<Expr>,
+        dx: Box<Expr>,
+        si: Box<Expr>,
+        di: Box<Expr>,
+    },
+
     // Object/property access
     PropertyGet {
         object: Box<Expr>,

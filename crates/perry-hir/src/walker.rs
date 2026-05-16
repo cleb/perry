@@ -655,6 +655,22 @@ where
                 f(a);
             }
         }
+        Expr::X86Interrupt {
+            ax,
+            bx,
+            cx,
+            dx,
+            si,
+            di,
+            ..
+        } => {
+            f(ax);
+            f(bx);
+            f(cx);
+            f(dx);
+            f(si);
+            f(di);
+        }
 
         // ─── Yield (optional value) ───────────────────────────────────────
         Expr::Yield { value, .. } => {
@@ -1919,6 +1935,22 @@ where
             for a in args {
                 f(a);
             }
+        }
+        Expr::X86Interrupt {
+            ax,
+            bx,
+            cx,
+            dx,
+            si,
+            di,
+            ..
+        } => {
+            f(ax);
+            f(bx);
+            f(cx);
+            f(dx);
+            f(si);
+            f(di);
         }
         Expr::Yield { value, .. } => {
             if let Some(v) = value {

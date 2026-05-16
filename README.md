@@ -338,8 +338,15 @@ App({ title: 'My App', width: 800, height: 500, body: split });
 | Android | Android Views (JNI) | `--target android` |
 | Windows | Win32 | *(default on Windows)* |
 | Linux | GTK4 | *(default on Linux)* |
+| Bare-metal x86 | Freestanding 32-bit ELF | `--target x86-freestanding` |
 | Web | DOM (JS codegen) | `--target web` |
 | WebAssembly | DOM (WASM) | `--target wasm` |
+
+The bare-metal x86 target is for bootloader-style pipelines: it emits
+`i386-unknown-none-elf` code without libc or Perry's hosted runtime bootstrap.
+Use simple numeric/control-flow TypeScript or `--no-link` and provide your own
+runtime/linker script via `PERRY_X86_LINKER_SCRIPT`. It requires LLVM `clang`
+for object emission and `ld.lld` for linked ELF output.
 
 **127+ UI functions** — widgets (Button, Text, TextField, Toggle, Slider, Picker, Table, Canvas, Image, ProgressView, SecureField, NavigationStack, ZStack, LazyVStack, Form/Section, CameraView, SplitView), layout control (alignment, distribution, match-parent, content hugging, overlay positioning, edge insets), and system APIs (keychain, notifications, file dialogs, clipboard, dark mode, openURL, audio capture).
 

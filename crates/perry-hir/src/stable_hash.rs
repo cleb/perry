@@ -1436,6 +1436,24 @@ impl SH for Expr {
                 method.hash(h);
                 args.hash(h);
             }
+            Expr::X86Interrupt {
+                int_no,
+                ax,
+                bx,
+                cx,
+                dx,
+                si,
+                di,
+            } => {
+                tag(h, 250);
+                int_no.hash(h);
+                ax.hash(h);
+                bx.hash(h);
+                cx.hash(h);
+                dx.hash(h);
+                si.hash(h);
+                di.hash(h);
+            }
             Expr::PropertyGet { object, property } => {
                 tag(h, 24);
                 object.as_ref().hash(h);

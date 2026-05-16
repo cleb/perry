@@ -146,6 +146,10 @@ pub struct CompileOptions {
     /// as bytes instead of invoking `clang -c` to produce an object file.
     /// Used by the bitcode-link path (`PERRY_LLVM_BITCODE_LINK=1`).
     pub emit_ir_only: bool,
+    /// Emit a freestanding entry: no Perry runtime bootstrap, no GC root
+    /// registration, and no event-loop tail. Used by bare-metal targets that
+    /// cannot link libc or Perry's hosted Rust runtime.
+    pub freestanding: bool,
 
     // ── Cross-module import plumbing ──
     /// Locals that are namespace imports (`import * as X from "./mod"`).
@@ -620,6 +624,7 @@ pub fn compile_module(hir: &HirModule, opts: CompileOptions) -> Result<Vec<u8>> 
     crate::block::FAST_MATH.store(opts.fast_math, std::sync::atomic::Ordering::Relaxed);
 
     let triple = opts.target.clone().unwrap_or_else(default_target_triple);
+    let freestanding = opts.freestanding || is_freestanding_target_triple(&triple);
 
     let mut llmod = LlModule::new(&triple);
     // Null guard global: a zeroed i32 used as a safe dereference target
@@ -3072,6 +3077,7 @@ pub fn compile_module(hir: &HirModule, opts: CompileOptions) -> Result<Vec<u8>> 
         &closure_rest_params,
         &cross_module,
         &opts.output_type,
+        freestanding,
         &namespace_key_globals,
     )
     .with_context(|| format!("lowering entry of module '{}'", hir.name))?;
@@ -4285,6 +4291,7 @@ fn compile_module_entry(
     closure_rest_params: &HashMap<u32, usize>,
     cross_module: &CrossModuleCtx,
     output_type: &str,
+    freestanding: bool,
     // Issue #100: parallel-to-`cross_module.namespace_entries` list of
     // `(string_constant_global_name, byte_len)` for each export-key.
     // The populator emits one `getelementptr` per key into the stack
@@ -4344,7 +4351,9 @@ fn compile_module_entry(
         let _ = main.create_block("entry");
         {
             let blk = main.block_mut(0).unwrap();
-            blk.call_void("js_gc_init", &[]);
+            if !freestanding {
+                blk.call_void("js_gc_init", &[]);
+            }
             // Wire up stdlib HANDLE_METHOD_DISPATCH eagerly when stdlib is
             // linked. Previously this was only called from
             // `ensure_pump_registered`, which fires lazily on the first
@@ -4552,7 +4561,9 @@ fn compile_module_entry(
         // number-valued globals too — `try_mark_value` + the raw-pointer
         // fallback both validate against the known-heap-pointer set and
         // discard non-matching bits.
-        register_module_globals_as_gc_roots(&mut ctx, module_globals);
+        if !freestanding {
+            register_module_globals_as_gc_roots(&mut ctx, module_globals);
+        }
         // Initialize static class fields with their declared init
         // expressions. Runs once at the top of main, before user code.
         init_static_fields(&mut ctx, hir)?;
@@ -4590,6 +4601,8 @@ fn compile_module_entry(
                 // return after running top-level statements (which set up
                 // module-level state like Maps, class registrations, etc.).
                 ctx.block().ret_void();
+            } else if freestanding {
+                ctx.block().ret(I32, "0");
             } else {
                 // Event loop: keep running while there are active event
                 // sources (timers, intervals, WS servers, pending stdlib
@@ -6170,6 +6183,10 @@ pub(crate) fn default_target_triple() -> String {
     }
 }
 
+fn is_freestanding_target_triple(triple: &str) -> bool {
+    matches!(triple, "i386-unknown-none-elf" | "i686-unknown-none-elf")
+}
+
 /// Map a Perry `--target <name>` string to the LLVM triple used by
 /// `clang -target <triple>` / `llc -mtriple=<triple>`. The short
 /// names are the public `--target` surface exposed by the CLI;
@@ -6187,6 +6204,7 @@ pub(crate) fn default_target_triple() -> String {
 ///  * `macos` (aarch64 alias)          → arm64-apple-macosx15.0.0
 ///  * `macos-x86_64`                   → x86_64-apple-macosx15.0.0
 ///  * `windows`                        → x86_64-pc-windows-msvc
+///  * `x86`, `x86-freestanding`        → i386-unknown-none-elf
 ///  * anything else                    → None (use host default)
 pub fn resolve_target_triple(name: &str) -> Option<String> {
     match name {
@@ -6206,6 +6224,7 @@ pub fn resolve_target_triple(name: &str) -> Option<String> {
         "macos" => Some("arm64-apple-macosx15.0.0".to_string()),
         "macos-x86_64" => Some("x86_64-apple-macosx15.0.0".to_string()),
         "windows" => Some("x86_64-pc-windows-msvc".to_string()),
+        "x86" | "x86-freestanding" => Some("i386-unknown-none-elf".to_string()),
         _ => None,
     }
 }

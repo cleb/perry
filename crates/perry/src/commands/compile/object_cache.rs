@@ -141,6 +141,7 @@ pub fn compute_object_cache_key(
     // doesn't usually move between rebuilds.
     h.field("build_id", &format!("{:016x}", perry_build_id()));
     h.field("ir_only", if opts.emit_ir_only { "1" } else { "0" });
+    h.field("freestanding", if opts.freestanding { "1" } else { "0" });
 
     // HIR fingerprint (issue #686). Computed by
     // `perry_hir::stable_hash::hash_module` over the post-transform HIR
@@ -629,6 +630,7 @@ mod object_cache_tests {
             namespace_node_submodules: std::collections::HashMap::new(),
             namespace_member_prefixes: std::collections::HashMap::new(),
             emit_ir_only: false,
+            freestanding: false,
             namespace_imports: Vec::new(),
             imported_classes: Vec::new(),
             imported_enums: Vec::new(),

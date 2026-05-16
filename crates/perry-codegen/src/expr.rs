@@ -29,7 +29,7 @@ use crate::type_analysis::{
     compute_auto_captures, is_array_expr, is_bigint_expr, is_bool_expr, is_map_expr,
     is_numeric_expr, is_set_expr, is_string_expr, is_url_search_params_expr, receiver_class_name,
 };
-use crate::types::{DOUBLE, I1, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, I1, I16, I32, I64, I8, PTR};
 
 /// Inline NaN-box of a raw heap pointer with `POINTER_TAG`.
 pub(crate) fn nanbox_pointer_inline(blk: &mut LlBlock, ptr_i64: &str) -> String {
@@ -46,6 +46,19 @@ pub(crate) fn nanbox_pointer_inline(blk: &mut LlBlock, ptr_i64: &str) -> String 
 pub(crate) fn nanbox_bigint_inline(blk: &mut LlBlock, ptr_i64: &str) -> String {
     let tagged = blk.or(I64, ptr_i64, BIGINT_TAG_I64);
     blk.bitcast_i64_to_double(&tagged)
+}
+
+fn lower_x86_interrupt(ctx: &mut FnCtx<'_>, int_no: u8, regs: [&Expr; 6]) -> Result<()> {
+    let mut inputs = Vec::with_capacity(regs.len());
+    for reg in regs {
+        let i32_value = lower_expr_as_i32(ctx, reg)?;
+        inputs.push(ctx.block().trunc(I32, &i32_value, I16));
+    }
+    ctx.block().emit_raw(format!(
+        "call void asm sideeffect \"int $$0x{int_no:02x}\", \"{{ax}},{{bx}},{{cx}},{{dx}},{{si}},{{di}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(i16 {}, i16 {}, i16 {}, i16 {}, i16 {}, i16 {})",
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5]
+    ));
+    Ok(())
 }
 
 /// Issue #678: resolve the actual symbol-suffix for an imported name.
@@ -1103,6 +1116,19 @@ pub(crate) fn lower_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // and `void (sideEffect = 42)` for discarding an assignment value.
         Expr::Void(operand) => {
             let _ = lower_expr(ctx, operand)?;
+            Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
+        }
+
+        Expr::X86Interrupt {
+            int_no,
+            ax,
+            bx,
+            cx,
+            dx,
+            si,
+            di,
+        } => {
+            lower_x86_interrupt(ctx, *int_no, [&**ax, &**bx, &**cx, &**dx, &**si, &**di])?;
             Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
         }
 
