@@ -1376,14 +1376,16 @@ pub fn run_with_parse_cache(
     if args.target.as_deref() == Some("wearos-tile") {
         return compile_for_wearos_tile(&ctx, &args, format);
     }
-    if is_x86_freestanding_target(args.target.as_deref())
-        && args
-            .output
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            == Some("com")
-    {
+    let x86_raw_output = args
+        .output
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            matches!(ext.as_str(), "bin" | "com")
+        });
+    if is_x86_freestanding_target(args.target.as_deref()) && x86_raw_output {
         return compile_for_x86_com(&ctx, &args, format);
     }
 

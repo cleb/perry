@@ -6075,6 +6075,41 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                     });
                 }
 
+                if matches!(
+                    func_name,
+                    "x86Asm"
+                        | "x86Label"
+                        | "x86Jump"
+                        | "x86PeekByte"
+                        | "x86PokeByte"
+                        | "x86PeekWord"
+                        | "x86PokeWord"
+                        | "x86PeekFar"
+                        | "x86PokeFar"
+                        | "x86ReadDisk"
+                        | "x86InstallInterruptStub"
+                        | "x86FarJump"
+                        | "x86SetSegments"
+                        | "x86Halt"
+                        | "x86Cli"
+                        | "x86Sti"
+                        | "x86InB"
+                        | "x86OutB"
+                        | "x86Bytes"
+                        | "x86Cstr"
+                        | "x86Dstr"
+                        | "x86LaunchProgram"
+                        | "x86Trampoline"
+                ) {
+                    return Ok(Expr::NativeMethodCall {
+                        module: "__x86_raw".to_string(),
+                        class_name: None,
+                        object: None,
+                        method: func_name.to_string(),
+                        args,
+                    });
+                }
+
                 // Check if this is a call on a default import from a native module
                 // e.g., Fastify() where import Fastify from 'fastify'
                 if let Some((module_name, None)) = ctx.lookup_native_module(func_name) {

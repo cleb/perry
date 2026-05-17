@@ -45,8 +45,24 @@ pub(super) fn compile_for_x86_com(
             anyhow!("x86 raw binary output requires a native TypeScript entry module")
         })?;
 
+    let origin = match output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bin") => 0x1000,
+        _ => 0x0100,
+    };
     let mut backend = X86Raw16Backend::new();
-    backend.emit_stmts(&module.init)?;
+    for func in &module.functions {
+        backend.register_function(func);
+    }
+    backend.emit_init(&module.init)?;
+    backend.emit_init_terminator();
+    for func in &module.functions {
+        backend.emit_function(func)?;
+    }
     let asm = backend.finish();
 
     let temp_dir = std::env::temp_dir().join(format!("perry_x86_com_{}", std::process::id()));
@@ -70,7 +86,14 @@ pub(super) fn compile_for_x86_com(
     }
 
     let ld_status = Command::new("ld")
-        .args(["-m", "elf_i386", "-Ttext", "0x100", "--oformat", "binary"])
+        .args([
+            "-m",
+            "elf_i386",
+            "-Ttext",
+            &format!("0x{origin:x}"),
+            "--oformat",
+            "binary",
+        ])
         .arg(&obj_path)
         .arg("-o")
         .arg(&output_path)
@@ -105,8 +128,14 @@ pub(super) fn compile_for_x86_com(
 struct X86Raw16Backend {
     asm: String,
     data: Vec<String>,
+    trampolines: Vec<String>,
     locals: HashMap<perry_types::LocalId, String>,
+    func_id_to_name: HashMap<perry_types::FuncId, String>,
+    current_function: Option<String>,
     next_label: usize,
+    next_string: usize,
+    break_labels: Vec<String>,
+    continue_labels: Vec<String>,
 }
 
 impl X86Raw16Backend {
@@ -119,14 +148,20 @@ impl X86Raw16Backend {
         Self {
             asm,
             data: Vec::new(),
+            trampolines: Vec::new(),
             locals: HashMap::new(),
+            func_id_to_name: HashMap::new(),
+            current_function: None,
             next_label: 0,
+            next_string: 0,
+            break_labels: Vec::new(),
+            continue_labels: Vec::new(),
         }
     }
 
     fn finish(mut self) -> String {
-        if !self.asm.contains("int 0x20") && !self.asm.contains("int 0x21") {
-            self.asm.push_str("  ret\n");
+        for tramp in self.trampolines {
+            self.asm.push_str(&tramp);
         }
         if !self.data.is_empty() {
             self.asm.push_str(".align 2\n");
@@ -135,6 +170,51 @@ impl X86Raw16Backend {
             }
         }
         self.asm
+    }
+
+    fn emit_init_terminator(&mut self) {
+        self.asm.push_str("__perry_init_end:\n");
+        self.asm.push_str("  cli\n");
+        self.asm.push_str("  hlt\n");
+        self.asm.push_str("  jmp __perry_init_end\n");
+    }
+
+    fn register_function(&mut self, func: &perry_hir::Function) {
+        self.func_id_to_name.insert(func.id, func.name.clone());
+    }
+
+    fn emit_init(&mut self, stmts: &[perry_hir::Stmt]) -> Result<()> {
+        self.current_function = None;
+        self.emit_stmts(stmts)
+    }
+
+    fn emit_function(&mut self, func: &perry_hir::Function) -> Result<()> {
+        if func.is_async || func.is_generator {
+            return Err(anyhow!(
+                "x86 raw 16-bit backend does not support async or generator functions: {}",
+                func.name
+            ));
+        }
+        self.current_function = Some(func.name.clone());
+        let label = format!("__perry_fn_{}", func.name);
+        let exit_label = format!("__perry_fn_{}_exit", func.name);
+        self.asm.push_str(&format!("{label}:\n"));
+        self.asm.push_str("  push bp\n");
+        self.asm.push_str("  mov bp, sp\n");
+        for (i, param) in func.params.iter().enumerate() {
+            let slot = self.local_label(param.id);
+            let off = 4 + (i as i32) * 2;
+            self.asm.push_str(&format!("  mov ax, WORD PTR [bp+{off}]\n"));
+            self.asm
+                .push_str(&format!("  mov WORD PTR [{slot}], ax\n"));
+        }
+        self.emit_stmts(&func.body)?;
+        self.asm.push_str(&format!("{exit_label}:\n"));
+        self.asm.push_str("  mov sp, bp\n");
+        self.asm.push_str("  pop bp\n");
+        self.asm.push_str("  ret\n");
+        self.current_function = None;
+        Ok(())
     }
 
     fn label(&mut self, prefix: &str) -> String {
@@ -147,9 +227,43 @@ impl X86Raw16Backend {
         if let Some(label) = self.locals.get(&id) {
             return label.clone();
         }
-        let label = format!("__perry_local_{id}");
+        let scope = self
+            .current_function
+            .as_deref()
+            .map(|n| format!("fn_{n}"))
+            .unwrap_or_else(|| "init".to_string());
+        let label = format!("__perry_{scope}_local_{id}");
         self.locals.insert(id, label.clone());
         self.data.push(format!("{label}: .word 0\n"));
+        label
+    }
+
+    fn add_string_data(&mut self, bytes: &[u8]) -> String {
+        let label = format!("__perry_str_{}", self.next_string);
+        self.next_string += 1;
+        let mut line = format!("{label}:");
+        for b in bytes {
+            line.push_str(&format!(" .byte 0x{:02x},", b));
+        }
+        line.push_str(" 0x00\n");
+        self.data.push(line);
+        label
+    }
+
+    fn add_raw_bytes(&mut self, bytes: &[u8]) -> String {
+        let label = format!("__perry_bytes_{}", self.next_string);
+        self.next_string += 1;
+        let mut line = format!("{label}:");
+        if bytes.is_empty() {
+            line.push_str(" .byte 0\n");
+        } else {
+            let pairs: Vec<String> =
+                bytes.iter().map(|b| format!("0x{:02x}", b)).collect();
+            line.push_str(" .byte ");
+            line.push_str(&pairs.join(", "));
+            line.push('\n');
+        }
+        self.data.push(line);
         label
     }
 
@@ -175,8 +289,16 @@ impl X86Raw16Backend {
                 self.emit_expr(expr)?;
                 Ok(())
             }
-            perry_hir::Stmt::Return(_) => {
-                self.asm.push_str("  ret\n");
+            perry_hir::Stmt::Return(value) => {
+                if let Some(expr) = value {
+                    self.emit_expr_to_reg(expr, "ax")?;
+                }
+                if let Some(fn_name) = self.current_function.clone() {
+                    self.asm
+                        .push_str(&format!("  jmp __perry_fn_{fn_name}_exit\n"));
+                } else {
+                    self.asm.push_str("  ret\n");
+                }
                 Ok(())
             }
             perry_hir::Stmt::For {
@@ -189,12 +311,18 @@ impl X86Raw16Backend {
                     self.emit_stmt(init)?;
                 }
                 let head = self.label("for_head");
+                let cont = self.label("for_cont");
                 let done = self.label("for_done");
                 self.asm.push_str(&format!("{head}:\n"));
                 if let Some(condition) = condition {
                     self.emit_condition_jump_false(condition, &done)?;
                 }
+                self.break_labels.push(done.clone());
+                self.continue_labels.push(cont.clone());
                 self.emit_stmts(body)?;
+                self.continue_labels.pop();
+                self.break_labels.pop();
+                self.asm.push_str(&format!("{cont}:\n"));
                 if let Some(update) = update {
                     self.emit_expr(update)?;
                 }
@@ -202,6 +330,70 @@ impl X86Raw16Backend {
                 self.asm.push_str(&format!("{done}:\n"));
                 Ok(())
             }
+            perry_hir::Stmt::While { condition, body } => {
+                let head = self.label("while_head");
+                let done = self.label("while_done");
+                self.asm.push_str(&format!("{head}:\n"));
+                self.emit_condition_jump_false(condition, &done)?;
+                self.break_labels.push(done.clone());
+                self.continue_labels.push(head.clone());
+                self.emit_stmts(body)?;
+                self.continue_labels.pop();
+                self.break_labels.pop();
+                self.asm.push_str(&format!("  jmp {head}\n"));
+                self.asm.push_str(&format!("{done}:\n"));
+                Ok(())
+            }
+            perry_hir::Stmt::DoWhile { body, condition } => {
+                let head = self.label("do_head");
+                let cont = self.label("do_cont");
+                let done = self.label("do_done");
+                self.asm.push_str(&format!("{head}:\n"));
+                self.break_labels.push(done.clone());
+                self.continue_labels.push(cont.clone());
+                self.emit_stmts(body)?;
+                self.continue_labels.pop();
+                self.break_labels.pop();
+                self.asm.push_str(&format!("{cont}:\n"));
+                self.emit_condition_jump_false(condition, &done)?;
+                self.asm.push_str(&format!("  jmp {head}\n"));
+                self.asm.push_str(&format!("{done}:\n"));
+                Ok(())
+            }
+            perry_hir::Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let else_label = self.label("if_else");
+                let done = self.label("if_done");
+                self.emit_condition_jump_false(condition, &else_label)?;
+                self.emit_stmts(then_branch)?;
+                self.asm.push_str(&format!("  jmp {done}\n"));
+                self.asm.push_str(&format!("{else_label}:\n"));
+                if let Some(else_branch) = else_branch {
+                    self.emit_stmts(else_branch)?;
+                }
+                self.asm.push_str(&format!("{done}:\n"));
+                Ok(())
+            }
+            perry_hir::Stmt::Break => {
+                let target = self
+                    .break_labels
+                    .last()
+                    .ok_or_else(|| anyhow!("x86 raw 16-bit backend saw break outside a loop"))?;
+                self.asm.push_str(&format!("  jmp {target}\n"));
+                Ok(())
+            }
+            perry_hir::Stmt::Continue => {
+                let target = self
+                    .continue_labels
+                    .last()
+                    .ok_or_else(|| anyhow!("x86 raw 16-bit backend saw continue outside a loop"))?;
+                self.asm.push_str(&format!("  jmp {target}\n"));
+                Ok(())
+            }
+            perry_hir::Stmt::PreallocateBoxes(_) => Ok(()),
             other => Err(anyhow!(
                 "x86 raw 16-bit backend does not support statement yet: {:?}",
                 other
@@ -212,28 +404,7 @@ impl X86Raw16Backend {
     fn emit_expr(&mut self, expr: &perry_hir::Expr) -> Result<()> {
         match expr {
             perry_hir::Expr::Void(inner) => self.emit_expr(inner),
-            perry_hir::Expr::X86Interrupt {
-                int_no,
-                ax,
-                bx,
-                cx,
-                dx,
-                si,
-                di,
-            } => {
-                for (reg, value) in [
-                    ("ax", ax.as_ref()),
-                    ("bx", bx.as_ref()),
-                    ("cx", cx.as_ref()),
-                    ("dx", dx.as_ref()),
-                    ("si", si.as_ref()),
-                    ("di", di.as_ref()),
-                ] {
-                    self.emit_expr_to_reg(value, reg)?;
-                }
-                self.asm.push_str(&format!("  int 0x{int_no:02x}\n"));
-                Ok(())
-            }
+            perry_hir::Expr::X86Interrupt { .. } => self.emit_x86_interrupt(expr),
             perry_hir::Expr::LocalSet(id, value) => {
                 let label = self.local_label(*id);
                 self.emit_expr_to_reg(value, "ax")?;
@@ -251,6 +422,16 @@ impl X86Raw16Backend {
                     .push_str(&format!("  {instr} WORD PTR [{label}]\n"));
                 Ok(())
             }
+            perry_hir::Expr::NativeMethodCall {
+                module,
+                method,
+                args,
+                ..
+            } if module == "__x86_raw" => self.emit_x86_raw_call(method, args),
+            perry_hir::Expr::Call { callee, args, .. } => {
+                self.emit_call(callee, args)?;
+                Ok(())
+            }
             other => Err(anyhow!(
                 "x86 raw 16-bit backend does not support expression yet: {:?}",
                 other
@@ -265,6 +446,11 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov {reg}, 0x{:04x}\n", *n as u16));
                 Ok(())
             }
+            perry_hir::Expr::Integer(n) if (i16::MIN as i64..0).contains(n) => {
+                self.asm
+                    .push_str(&format!("  mov {reg}, 0x{:04x}\n", *n as i16 as u16));
+                Ok(())
+            }
             perry_hir::Expr::Number(n)
                 if n.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(n) =>
             {
@@ -272,10 +458,130 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov {reg}, 0x{:04x}\n", *n as u16));
                 Ok(())
             }
+            perry_hir::Expr::Bool(b) => {
+                self.asm
+                    .push_str(&format!("  mov {reg}, {}\n", if *b { 1 } else { 0 }));
+                Ok(())
+            }
             perry_hir::Expr::LocalGet(id) => {
                 let label = self.local_label(*id);
                 self.asm
                     .push_str(&format!("  mov {reg}, WORD PTR [{label}]\n"));
+                Ok(())
+            }
+            perry_hir::Expr::Binary { op, left, right } => {
+                self.emit_expr_to_reg(left, "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(right, "bx")?;
+                self.asm.push_str("  pop ax\n");
+                let instr = match op {
+                    perry_hir::BinaryOp::Add => "add",
+                    perry_hir::BinaryOp::Sub => "sub",
+                    perry_hir::BinaryOp::BitAnd => "and",
+                    perry_hir::BinaryOp::BitOr => "or",
+                    perry_hir::BinaryOp::BitXor => "xor",
+                    perry_hir::BinaryOp::Shl => {
+                        self.asm.push_str("  mov cx, bx\n");
+                        self.asm.push_str("  shl ax, cl\n");
+                        if reg != "ax" {
+                            self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                        }
+                        return Ok(());
+                    }
+                    perry_hir::BinaryOp::Shr => {
+                        self.asm.push_str("  mov cx, bx\n");
+                        self.asm.push_str("  sar ax, cl\n");
+                        if reg != "ax" {
+                            self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                        }
+                        return Ok(());
+                    }
+                    perry_hir::BinaryOp::UShr => {
+                        self.asm.push_str("  mov cx, bx\n");
+                        self.asm.push_str("  shr ax, cl\n");
+                        if reg != "ax" {
+                            self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                        }
+                        return Ok(());
+                    }
+                    perry_hir::BinaryOp::Mul => {
+                        self.asm.push_str("  imul bx\n");
+                        if reg != "ax" {
+                            self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                        }
+                        return Ok(());
+                    }
+                    perry_hir::BinaryOp::Div => {
+                        self.asm.push_str("  cwd\n");
+                        self.asm.push_str("  idiv bx\n");
+                        if reg != "ax" {
+                            self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                        }
+                        return Ok(());
+                    }
+                    perry_hir::BinaryOp::Mod => {
+                        self.asm.push_str("  cwd\n");
+                        self.asm.push_str("  idiv bx\n");
+                        self.asm.push_str("  mov ax, dx\n");
+                        if reg != "ax" {
+                            self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                        }
+                        return Ok(());
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "x86 raw 16-bit backend does not support binary op yet: {:?}",
+                            other
+                        ))
+                    }
+                };
+                self.asm.push_str(&format!("  {instr} ax, bx\n"));
+                if reg != "ax" {
+                    self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                }
+                Ok(())
+            }
+            perry_hir::Expr::Unary { op, operand } => {
+                self.emit_expr_to_reg(operand, "ax")?;
+                match op {
+                    perry_hir::UnaryOp::Neg => self.asm.push_str("  neg ax\n"),
+                    perry_hir::UnaryOp::BitNot => self.asm.push_str("  not ax\n"),
+                    perry_hir::UnaryOp::Not => {
+                        self.asm.push_str("  cmp ax, 0\n");
+                        self.asm.push_str("  mov ax, 0\n");
+                        self.asm.push_str("  sete al\n");
+                    }
+                    perry_hir::UnaryOp::Pos => {}
+                }
+                if reg != "ax" {
+                    self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                }
+                Ok(())
+            }
+            perry_hir::Expr::X86Interrupt { .. } => {
+                self.emit_x86_interrupt(expr)?;
+                if reg != "ax" {
+                    self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                }
+                Ok(())
+            }
+            perry_hir::Expr::NativeMethodCall {
+                module,
+                method,
+                args,
+                ..
+            } if module == "__x86_raw" => {
+                self.emit_x86_raw_call(method, args)?;
+                if reg != "ax" {
+                    self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                }
+                Ok(())
+            }
+            perry_hir::Expr::Call { callee, args, .. } => {
+                self.emit_call(callee, args)?;
+                if reg != "ax" {
+                    self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                }
                 Ok(())
             }
             other => Err(anyhow!(
@@ -289,7 +595,9 @@ impl X86Raw16Backend {
         match expr {
             perry_hir::Expr::Compare { op, left, right } => {
                 self.emit_expr_to_reg(left, "ax")?;
+                self.asm.push_str("  push ax\n");
                 self.emit_expr_to_reg(right, "bx")?;
+                self.asm.push_str("  pop ax\n");
                 self.asm.push_str("  cmp ax, bx\n");
                 let jump = match op {
                     perry_hir::CompareOp::Eq | perry_hir::CompareOp::LooseEq => "jne",
@@ -302,12 +610,447 @@ impl X86Raw16Backend {
                 self.asm.push_str(&format!("  {jump} {target}\n"));
                 Ok(())
             }
-            other => Err(anyhow!(
-                "x86 raw 16-bit backend supports compare conditions only, got: {:?}",
-                other
-            )),
+            other => {
+                self.emit_expr_to_reg(other, "ax")?;
+                self.asm.push_str("  cmp ax, 0\n");
+                self.asm.push_str(&format!("  je {target}\n"));
+                Ok(())
+            }
         }
     }
+
+    fn emit_call(&mut self, callee: &perry_hir::Expr, args: &[perry_hir::Expr]) -> Result<()> {
+        for arg in args.iter().rev() {
+            self.emit_expr_to_reg(arg, "ax")?;
+            self.asm.push_str("  push ax\n");
+        }
+        let fn_label = match callee {
+            perry_hir::Expr::FuncRef(id) => {
+                let name = self
+                    .func_id_to_name
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("call to unknown function id {id}"))?;
+                format!("__perry_fn_{name}")
+            }
+            other => {
+                return Err(anyhow!(
+                    "x86 raw 16-bit backend only supports direct function calls, got: {:?}",
+                    other
+                ))
+            }
+        };
+        self.asm.push_str(&format!("  call {fn_label}\n"));
+        if !args.is_empty() {
+            self.asm
+                .push_str(&format!("  add sp, {}\n", args.len() * 2));
+        }
+        Ok(())
+    }
+
+    fn emit_x86_interrupt(&mut self, expr: &perry_hir::Expr) -> Result<()> {
+        let perry_hir::Expr::X86Interrupt {
+            int_no,
+            ax,
+            bx,
+            cx,
+            dx,
+            si,
+            di,
+        } = expr
+        else {
+            return Err(anyhow!("emit_x86_interrupt called on non-interrupt expr"));
+        };
+        self.emit_expr_to_reg(di, "ax")?;
+        self.asm.push_str("  push ax\n");
+        self.emit_expr_to_reg(si, "ax")?;
+        self.asm.push_str("  push ax\n");
+        self.emit_expr_to_reg(dx, "ax")?;
+        self.asm.push_str("  push ax\n");
+        self.emit_expr_to_reg(cx, "ax")?;
+        self.asm.push_str("  push ax\n");
+        self.emit_expr_to_reg(bx, "ax")?;
+        self.asm.push_str("  push ax\n");
+        self.emit_expr_to_reg(ax, "ax")?;
+        self.asm.push_str("  pop bx\n");
+        self.asm.push_str("  pop cx\n");
+        self.asm.push_str("  pop dx\n");
+        self.asm.push_str("  pop si\n");
+        self.asm.push_str("  pop di\n");
+        self.asm.push_str(&format!("  int 0x{int_no:02x}\n"));
+        Ok(())
+    }
+
+    fn emit_x86_raw_call(&mut self, method: &str, args: &[perry_hir::Expr]) -> Result<()> {
+        match method {
+            "x86Asm" => {
+                let Some(perry_hir::Expr::String(asm)) = args.first() else {
+                    return Err(anyhow!("x86Asm expects one string literal argument"));
+                };
+                for line in asm.lines() {
+                    self.asm.push_str("  ");
+                    self.asm.push_str(line);
+                    self.asm.push('\n');
+                }
+                Ok(())
+            }
+            "x86Label" => {
+                let Some(perry_hir::Expr::String(label)) = args.first() else {
+                    return Err(anyhow!("x86Label expects one string literal argument"));
+                };
+                validate_x86_label(label)?;
+                self.asm.push_str(label);
+                self.asm.push_str(":\n");
+                Ok(())
+            }
+            "x86Jump" => {
+                let Some(perry_hir::Expr::String(label)) = args.first() else {
+                    return Err(anyhow!("x86Jump expects one string literal argument"));
+                };
+                validate_x86_label(label)?;
+                self.asm.push_str(&format!("  jmp {label}\n"));
+                Ok(())
+            }
+            "x86PeekByte" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("x86PeekByte expects 1 argument"));
+                }
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.asm.push_str("  mov al, [bx]\n");
+                self.asm.push_str("  xor ah, ah\n");
+                Ok(())
+            }
+            "x86PokeByte" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("x86PokeByte expects 2 arguments"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  pop bx\n");
+                self.asm.push_str("  mov BYTE PTR [bx], al\n");
+                Ok(())
+            }
+            "x86PeekWord" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("x86PeekWord expects 1 argument"));
+                }
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.asm.push_str("  mov ax, WORD PTR [bx]\n");
+                Ok(())
+            }
+            "x86PokeWord" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("x86PokeWord expects 2 arguments"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  pop bx\n");
+                self.asm.push_str("  mov WORD PTR [bx], ax\n");
+                Ok(())
+            }
+            "x86PeekFar" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("x86PeekFar expects 2 arguments"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "bx")?;
+                self.asm.push_str("  pop ax\n");
+                self.asm.push_str("  push es\n");
+                self.asm.push_str("  mov es, ax\n");
+                self.asm.push_str("  mov al, BYTE PTR es:[bx]\n");
+                self.asm.push_str("  pop es\n");
+                self.asm.push_str("  xor ah, ah\n");
+                Ok(())
+            }
+            "x86PokeFar" => {
+                if args.len() != 3 {
+                    return Err(anyhow!("x86PokeFar expects 3 arguments"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[2], "ax")?;
+                self.asm.push_str("  pop bx\n");
+                self.asm.push_str("  pop cx\n");
+                self.asm.push_str("  push es\n");
+                self.asm.push_str("  mov es, cx\n");
+                self.asm.push_str("  mov BYTE PTR es:[bx], al\n");
+                self.asm.push_str("  pop es\n");
+                Ok(())
+            }
+            "x86ReadSector" | "x86ReadDisk" => {
+                if args.len() != 4 {
+                    return Err(anyhow!(
+                        "x86ReadDisk expects 4 arguments: drive, lba, destSeg, destOff"
+                    ));
+                }
+                self.emit_expr_to_reg(&args[3], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[2], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.asm
+                    .push_str("  call __perry_helper_read_disk\n");
+                self.asm.push_str("  add sp, 8\n");
+                self.emit_read_disk_helper();
+                Ok(())
+            }
+            "x86InstallInterruptStub" => {
+                if args.len() != 2 {
+                    return Err(anyhow!(
+                        "x86InstallInterruptStub expects (intNo, labelName)"
+                    ));
+                }
+                let int_no = literal_u8(&args[0])
+                    .ok_or_else(|| anyhow!("intNo must be a 0..255 literal"))?;
+                let perry_hir::Expr::String(label) = &args[1] else {
+                    return Err(anyhow!("labelName must be a string literal"));
+                };
+                validate_x86_label(label)?;
+                let vec_off = (int_no as u32) * 4;
+                self.asm.push_str("  push es\n");
+                self.asm.push_str("  push ax\n");
+                self.asm.push_str("  xor ax, ax\n");
+                self.asm.push_str("  mov es, ax\n");
+                self.asm
+                    .push_str(&format!("  mov WORD PTR es:[0x{vec_off:x}], offset {label}\n"));
+                self.asm
+                    .push_str(&format!("  mov WORD PTR es:[0x{:x}], 0\n", vec_off + 2));
+                self.asm.push_str("  pop ax\n");
+                self.asm.push_str("  pop es\n");
+                Ok(())
+            }
+            "x86FarJump" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("x86FarJump expects (seg, off)"));
+                }
+                let seg = literal_u16(&args[0]);
+                let off = literal_u16(&args[1]);
+                if let (Some(seg), Some(off)) = (seg, off) {
+                    self.asm
+                        .push_str(&format!("  ljmp 0x{seg:x}, 0x{off:x}\n"));
+                } else {
+                    self.emit_expr_to_reg(&args[0], "ax")?;
+                    self.asm.push_str("  push ax\n");
+                    self.emit_expr_to_reg(&args[1], "ax")?;
+                    self.asm.push_str("  push ax\n");
+                    self.asm.push_str("  retf\n");
+                }
+                Ok(())
+            }
+            "x86SetSegments" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("x86SetSegments expects (seg)"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  mov ds, ax\n");
+                self.asm.push_str("  mov es, ax\n");
+                Ok(())
+            }
+            "x86Halt" => {
+                if !args.is_empty() {
+                    return Err(anyhow!("x86Halt expects no arguments"));
+                }
+                let label = self.label("halt");
+                self.asm.push_str("  cli\n");
+                self.asm.push_str(&format!("{label}:\n"));
+                self.asm.push_str("  hlt\n");
+                self.asm.push_str(&format!("  jmp {label}\n"));
+                Ok(())
+            }
+            "x86Trampoline" => {
+                let Some(perry_hir::Expr::String(label)) = args.first() else {
+                    return Err(anyhow!(
+                        "x86Trampoline expects (labelName: string, body: string)"
+                    ));
+                };
+                validate_x86_label(label)?;
+                let Some(perry_hir::Expr::String(body)) = args.get(1) else {
+                    return Err(anyhow!(
+                        "x86Trampoline expects (labelName: string, body: string)"
+                    ));
+                };
+                let mut block = format!("{label}:\n");
+                for line in body.lines() {
+                    block.push_str("  ");
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                self.trampolines.push(block);
+                Ok(())
+            }
+            "x86Cli" => {
+                self.asm.push_str("  cli\n");
+                Ok(())
+            }
+            "x86Sti" => {
+                self.asm.push_str("  sti\n");
+                Ok(())
+            }
+            "x86Bytes" => {
+                let mut bytes = Vec::with_capacity(args.len());
+                for arg in args {
+                    bytes.push(literal_u8(arg).ok_or_else(|| {
+                        anyhow!("x86Bytes expects 0..255 integer literal arguments")
+                    })?);
+                }
+                let label = self.add_raw_bytes(&bytes);
+                self.asm
+                    .push_str(&format!("  mov ax, offset {label}\n"));
+                Ok(())
+            }
+            "x86Cstr" => {
+                let Some(perry_hir::Expr::String(s)) = args.first() else {
+                    return Err(anyhow!("x86Cstr expects one string literal argument"));
+                };
+                let mut bytes = s.as_bytes().to_vec();
+                bytes.push(0);
+                let label = self.add_raw_bytes(&bytes);
+                self.asm
+                    .push_str(&format!("  mov ax, offset {label}\n"));
+                Ok(())
+            }
+            "x86Dstr" => {
+                let Some(perry_hir::Expr::String(s)) = args.first() else {
+                    return Err(anyhow!("x86Dstr expects one string literal argument"));
+                };
+                let mut bytes = s.as_bytes().to_vec();
+                bytes.push(0x24);
+                let label = self.add_raw_bytes(&bytes);
+                self.asm
+                    .push_str(&format!("  mov ax, offset {label}\n"));
+                Ok(())
+            }
+            "x86LaunchProgram" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("x86LaunchProgram expects (seg, off)"));
+                }
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.asm.push_str("  push bx\n");
+                self.emit_expr_to_reg(&args[1], "cx")?;
+                self.asm.push_str("  pop bx\n");
+                self.asm.push_str("  cli\n");
+                self.asm.push_str("  mov ds, bx\n");
+                self.asm.push_str("  mov es, bx\n");
+                self.asm.push_str("  mov ss, bx\n");
+                self.asm.push_str("  mov sp, 0xfffe\n");
+                self.asm.push_str("  sti\n");
+                self.asm.push_str("  push bx\n");
+                self.asm.push_str("  push cx\n");
+                self.asm.push_str("  retf\n");
+                Ok(())
+            }
+            "x86InB" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("x86InB expects (port)"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  in al, dx\n");
+                self.asm.push_str("  xor ah, ah\n");
+                Ok(())
+            }
+            "x86OutB" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("x86OutB expects (port, value)"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  pop dx\n");
+                self.asm.push_str("  out dx, al\n");
+                Ok(())
+            }
+            _ => Err(anyhow!("unknown x86 raw backend primitive: {method}")),
+        }
+    }
+
+    fn emit_read_disk_helper(&mut self) {
+        let marker = "__perry_helper_read_disk_emitted";
+        if self.data.iter().any(|line| line.contains(marker)) {
+            return;
+        }
+        self.data.push(format!("{marker}: .byte 0\n"));
+        let mut helper = String::new();
+        helper.push_str("__perry_helper_read_disk:\n");
+        helper.push_str("  push bp\n");
+        helper.push_str("  mov bp, sp\n");
+        helper.push_str("  push es\n");
+        helper.push_str("  push bx\n");
+        helper.push_str("  push cx\n");
+        helper.push_str("  push dx\n");
+        helper.push_str("  push si\n");
+        helper.push_str("  push di\n");
+        helper.push_str("  mov ax, WORD PTR [bp+6]\n");
+        helper.push_str("  xor dx, dx\n");
+        helper.push_str("  mov bx, 18\n");
+        helper.push_str("  div bx\n");
+        helper.push_str("  push ax\n");
+        helper.push_str("  inc dl\n");
+        helper.push_str("  mov cl, dl\n");
+        helper.push_str("  pop ax\n");
+        helper.push_str("  xor dx, dx\n");
+        helper.push_str("  mov bx, 2\n");
+        helper.push_str("  div bx\n");
+        helper.push_str("  mov ch, al\n");
+        helper.push_str("  mov dh, dl\n");
+        helper.push_str("  mov dl, BYTE PTR [bp+4]\n");
+        helper.push_str("  mov ax, WORD PTR [bp+8]\n");
+        helper.push_str("  mov es, ax\n");
+        helper.push_str("  mov bx, WORD PTR [bp+10]\n");
+        helper.push_str("  mov ax, 0x0201\n");
+        helper.push_str("  int 0x13\n");
+        helper.push_str("  pop di\n");
+        helper.push_str("  pop si\n");
+        helper.push_str("  pop dx\n");
+        helper.push_str("  pop cx\n");
+        helper.push_str("  pop bx\n");
+        helper.push_str("  pop es\n");
+        helper.push_str("  mov sp, bp\n");
+        helper.push_str("  pop bp\n");
+        helper.push_str("  ret\n");
+        self.trampolines.push(helper);
+    }
+}
+
+fn literal_u8(expr: &perry_hir::Expr) -> Option<u8> {
+    match expr {
+        perry_hir::Expr::Integer(n) if (0..=255).contains(n) => Some(*n as u8),
+        perry_hir::Expr::Number(n) if n.fract() == 0.0 && (0.0..=255.0).contains(n) => {
+            Some(*n as u8)
+        }
+        _ => None,
+    }
+}
+
+fn literal_u16(expr: &perry_hir::Expr) -> Option<u16> {
+    match expr {
+        perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => Some(*n as u16),
+        perry_hir::Expr::Number(n) if n.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(n) => {
+            Some(*n as u16)
+        }
+        _ => None,
+    }
+}
+
+fn validate_x86_label(label: &str) -> Result<()> {
+    let mut chars = label.chars();
+    let Some(first) = chars.next() else {
+        return Err(anyhow!("x86 label cannot be empty"));
+    };
+    if !(first == '_' || first == '.' || first.is_ascii_alphabetic()) {
+        return Err(anyhow!("invalid x86 label: {label:?}"));
+    }
+    if !chars.all(|c| c == '_' || c == '.' || c.is_ascii_alphanumeric()) {
+        return Err(anyhow!("invalid x86 label: {label:?}"));
+    }
+    Ok(())
 }
 
 pub(super) fn generate_js_bundle(ctx: &CompilationContext, output_dir: &Path) -> Result<PathBuf> {
