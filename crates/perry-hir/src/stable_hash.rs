@@ -1444,6 +1444,7 @@ impl SH for Expr {
                 dx,
                 si,
                 di,
+                es,
             } => {
                 tag(h, 250);
                 int_no.hash(h);
@@ -1453,6 +1454,7 @@ impl SH for Expr {
                 dx.hash(h);
                 si.hash(h);
                 di.hash(h);
+                es.hash(h);
             }
             Expr::PropertyGet { object, property } => {
                 tag(h, 24);

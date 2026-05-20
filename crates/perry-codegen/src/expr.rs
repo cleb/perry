@@ -1127,6 +1127,7 @@ pub(crate) fn lower_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             dx,
             si,
             di,
+            es: _,
         } => {
             lower_x86_interrupt(ctx, *int_no, [&**ax, &**bx, &**cx, &**dx, &**si, &**di])?;
             Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))

@@ -964,7 +964,10 @@ pub enum Expr {
 
     /// Freestanding x86 software interrupt. Arguments are 16-bit register
     /// inputs in AX, BX, CX, DX, SI, DI order. The interrupt number must be
-    /// a compile-time integer literal for LLVM inline-asm emission.
+    /// a compile-time integer literal for LLVM inline-asm emission. `es` is
+    /// optional — when present, the freestanding x86 backend also loads ES
+    /// before the `int` (used by BIOS calls like INT 13h that take ES:BX).
+    /// The hosted LLVM backend always ignores it.
     X86Interrupt {
         int_no: u8,
         ax: Box<Expr>,
@@ -973,6 +976,7 @@ pub enum Expr {
         dx: Box<Expr>,
         si: Box<Expr>,
         di: Box<Expr>,
+        es: Option<Box<Expr>>,
     },
 
     // Object/property access

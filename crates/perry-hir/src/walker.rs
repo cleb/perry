@@ -662,6 +662,7 @@ where
             dx,
             si,
             di,
+            es,
             ..
         } => {
             f(ax);
@@ -670,6 +671,9 @@ where
             f(dx);
             f(si);
             f(di);
+            if let Some(e) = es {
+                f(e);
+            }
         }
 
         // ─── Yield (optional value) ───────────────────────────────────────
@@ -1943,6 +1947,7 @@ where
             dx,
             si,
             di,
+            es,
             ..
         } => {
             f(ax);
@@ -1951,6 +1956,9 @@ where
             f(dx);
             f(si);
             f(di);
+            if let Some(e) = es {
+                f(e);
+            }
         }
         Expr::Yield { value, .. } => {
             if let Some(v) = value {

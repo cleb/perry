@@ -6048,9 +6048,9 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                 }
 
                 if func_name == "x86Interrupt" {
-                    if args.len() != 7 {
+                    if args.len() != 7 && args.len() != 8 {
                         return Err(anyhow::anyhow!(
-                            "x86Interrupt expects 7 arguments: intNo, ax, bx, cx, dx, si, di"
+                            "x86Interrupt expects 7 arguments (intNo, ax, bx, cx, dx, si, di) or 8 (… plus es)"
                         ));
                     }
                     let int_no = match &args[0] {
@@ -6064,6 +6064,11 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                             ))
                         }
                     };
+                    let es = if args.len() == 8 {
+                        Some(Box::new(args[7].clone()))
+                    } else {
+                        None
+                    };
                     return Ok(Expr::X86Interrupt {
                         int_no,
                         ax: Box::new(args[1].clone()),
@@ -6072,6 +6077,7 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                         dx: Box::new(args[4].clone()),
                         si: Box::new(args[5].clone()),
                         di: Box::new(args[6].clone()),
+                        es,
                     });
                 }
 
@@ -6086,19 +6092,18 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                         | "x86PokeWord"
                         | "x86PeekFar"
                         | "x86PokeFar"
-                        | "x86ReadDisk"
-                        | "x86InstallInterruptStub"
                         | "x86FarJump"
                         | "x86SetSegments"
-                        | "x86Halt"
+                        | "x86LaunchProgram"
                         | "x86Cli"
                         | "x86Sti"
+                        | "x86Hlt"
                         | "x86InB"
                         | "x86OutB"
                         | "x86Bytes"
                         | "x86Cstr"
                         | "x86Dstr"
-                        | "x86LaunchProgram"
+                        | "x86LabelOffset"
                         | "x86Trampoline"
                 ) {
                     return Ok(Expr::NativeMethodCall {

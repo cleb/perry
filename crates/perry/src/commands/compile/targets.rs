@@ -657,10 +657,16 @@ impl X86Raw16Backend {
             dx,
             si,
             di,
+            es,
         } = expr
         else {
             return Err(anyhow!("emit_x86_interrupt called on non-interrupt expr"));
         };
+        if let Some(es_expr) = es {
+            self.emit_expr_to_reg(es_expr, "ax")?;
+            self.asm.push_str("  push es\n");
+            self.asm.push_str("  mov es, ax\n");
+        }
         self.emit_expr_to_reg(di, "ax")?;
         self.asm.push_str("  push ax\n");
         self.emit_expr_to_reg(si, "ax")?;
@@ -678,6 +684,9 @@ impl X86Raw16Backend {
         self.asm.push_str("  pop si\n");
         self.asm.push_str("  pop di\n");
         self.asm.push_str(&format!("  int 0x{int_no:02x}\n"));
+        if es.is_some() {
+            self.asm.push_str("  pop es\n");
+        }
         Ok(())
     }
 
@@ -782,51 +791,6 @@ impl X86Raw16Backend {
                 self.asm.push_str("  pop es\n");
                 Ok(())
             }
-            "x86ReadSector" | "x86ReadDisk" => {
-                if args.len() != 4 {
-                    return Err(anyhow!(
-                        "x86ReadDisk expects 4 arguments: drive, lba, destSeg, destOff"
-                    ));
-                }
-                self.emit_expr_to_reg(&args[3], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[2], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[1], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.asm
-                    .push_str("  call __perry_helper_read_disk\n");
-                self.asm.push_str("  add sp, 8\n");
-                self.emit_read_disk_helper();
-                Ok(())
-            }
-            "x86InstallInterruptStub" => {
-                if args.len() != 2 {
-                    return Err(anyhow!(
-                        "x86InstallInterruptStub expects (intNo, labelName)"
-                    ));
-                }
-                let int_no = literal_u8(&args[0])
-                    .ok_or_else(|| anyhow!("intNo must be a 0..255 literal"))?;
-                let perry_hir::Expr::String(label) = &args[1] else {
-                    return Err(anyhow!("labelName must be a string literal"));
-                };
-                validate_x86_label(label)?;
-                let vec_off = (int_no as u32) * 4;
-                self.asm.push_str("  push es\n");
-                self.asm.push_str("  push ax\n");
-                self.asm.push_str("  xor ax, ax\n");
-                self.asm.push_str("  mov es, ax\n");
-                self.asm
-                    .push_str(&format!("  mov WORD PTR es:[0x{vec_off:x}], offset {label}\n"));
-                self.asm
-                    .push_str(&format!("  mov WORD PTR es:[0x{:x}], 0\n", vec_off + 2));
-                self.asm.push_str("  pop ax\n");
-                self.asm.push_str("  pop es\n");
-                Ok(())
-            }
             "x86FarJump" => {
                 if args.len() != 2 {
                     return Err(anyhow!("x86FarJump expects (seg, off)"));
@@ -846,6 +810,12 @@ impl X86Raw16Backend {
                 Ok(())
             }
             "x86SetSegments" => {
+                // Single-instruction pair that loads DS and ES from one value.
+                // Note: changing DS invalidates subsequent access to TS local
+                // variables (which are DS-relative). Only safe at boundaries
+                // where the caller is done with kernel data (e.g. as part of a
+                // context switch, or right after entering from boot when DS may
+                // be undefined and you want to reset it to the kernel segment).
                 if args.len() != 1 {
                     return Err(anyhow!("x86SetSegments expects (seg)"));
                 }
@@ -854,15 +824,50 @@ impl X86Raw16Backend {
                 self.asm.push_str("  mov es, ax\n");
                 Ok(())
             }
-            "x86Halt" => {
-                if !args.is_empty() {
-                    return Err(anyhow!("x86Halt expects no arguments"));
+            "x86LaunchProgram" => {
+                // Atomic context switch into a user program. This is a
+                // primitive (not application logic decomposable into TS) because
+                // TS code itself depends on DS pointing at the kernel data
+                // segment: as soon as DS changes to the user segment, every
+                // subsequent kernel local-variable access reads from the wrong
+                // segment. The cli/DS/ES/SS:SP/sti/retf sequence therefore has
+                // to live in a single primitive that touches no DS-relative
+                // memory between switching DS and far-jumping out.
+                if args.len() != 2 {
+                    return Err(anyhow!("x86LaunchProgram expects (seg, off)"));
                 }
-                let label = self.label("halt");
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  pop bx\n");
+                // bx = seg, ax = off, both held in regs across the SS swap.
                 self.asm.push_str("  cli\n");
-                self.asm.push_str(&format!("{label}:\n"));
+                self.asm.push_str("  mov ds, bx\n");
+                self.asm.push_str("  mov es, bx\n");
+                self.asm.push_str("  mov ss, bx\n");
+                self.asm.push_str("  mov sp, 0xfffe\n");
+                self.asm.push_str("  push bx\n");
+                self.asm.push_str("  push ax\n");
+                self.asm.push_str("  sti\n");
+                self.asm.push_str("  retf\n");
+                Ok(())
+            }
+            "x86Hlt" => {
+                if !args.is_empty() {
+                    return Err(anyhow!("x86Hlt expects no arguments"));
+                }
                 self.asm.push_str("  hlt\n");
-                self.asm.push_str(&format!("  jmp {label}\n"));
+                Ok(())
+            }
+            "x86LabelOffset" => {
+                let Some(perry_hir::Expr::String(label)) = args.first() else {
+                    return Err(anyhow!(
+                        "x86LabelOffset expects one string literal argument"
+                    ));
+                };
+                validate_x86_label(label)?;
+                self.asm
+                    .push_str(&format!("  mov ax, offset {label}\n"));
                 Ok(())
             }
             "x86Trampoline" => {
@@ -928,25 +933,6 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov ax, offset {label}\n"));
                 Ok(())
             }
-            "x86LaunchProgram" => {
-                if args.len() != 2 {
-                    return Err(anyhow!("x86LaunchProgram expects (seg, off)"));
-                }
-                self.emit_expr_to_reg(&args[0], "bx")?;
-                self.asm.push_str("  push bx\n");
-                self.emit_expr_to_reg(&args[1], "cx")?;
-                self.asm.push_str("  pop bx\n");
-                self.asm.push_str("  cli\n");
-                self.asm.push_str("  mov ds, bx\n");
-                self.asm.push_str("  mov es, bx\n");
-                self.asm.push_str("  mov ss, bx\n");
-                self.asm.push_str("  mov sp, 0xfffe\n");
-                self.asm.push_str("  sti\n");
-                self.asm.push_str("  push bx\n");
-                self.asm.push_str("  push cx\n");
-                self.asm.push_str("  retf\n");
-                Ok(())
-            }
             "x86InB" => {
                 if args.len() != 1 {
                     return Err(anyhow!("x86InB expects (port)"));
@@ -969,53 +955,6 @@ impl X86Raw16Backend {
             }
             _ => Err(anyhow!("unknown x86 raw backend primitive: {method}")),
         }
-    }
-
-    fn emit_read_disk_helper(&mut self) {
-        let marker = "__perry_helper_read_disk_emitted";
-        if self.data.iter().any(|line| line.contains(marker)) {
-            return;
-        }
-        self.data.push(format!("{marker}: .byte 0\n"));
-        let mut helper = String::new();
-        helper.push_str("__perry_helper_read_disk:\n");
-        helper.push_str("  push bp\n");
-        helper.push_str("  mov bp, sp\n");
-        helper.push_str("  push es\n");
-        helper.push_str("  push bx\n");
-        helper.push_str("  push cx\n");
-        helper.push_str("  push dx\n");
-        helper.push_str("  push si\n");
-        helper.push_str("  push di\n");
-        helper.push_str("  mov ax, WORD PTR [bp+6]\n");
-        helper.push_str("  xor dx, dx\n");
-        helper.push_str("  mov bx, 18\n");
-        helper.push_str("  div bx\n");
-        helper.push_str("  push ax\n");
-        helper.push_str("  inc dl\n");
-        helper.push_str("  mov cl, dl\n");
-        helper.push_str("  pop ax\n");
-        helper.push_str("  xor dx, dx\n");
-        helper.push_str("  mov bx, 2\n");
-        helper.push_str("  div bx\n");
-        helper.push_str("  mov ch, al\n");
-        helper.push_str("  mov dh, dl\n");
-        helper.push_str("  mov dl, BYTE PTR [bp+4]\n");
-        helper.push_str("  mov ax, WORD PTR [bp+8]\n");
-        helper.push_str("  mov es, ax\n");
-        helper.push_str("  mov bx, WORD PTR [bp+10]\n");
-        helper.push_str("  mov ax, 0x0201\n");
-        helper.push_str("  int 0x13\n");
-        helper.push_str("  pop di\n");
-        helper.push_str("  pop si\n");
-        helper.push_str("  pop dx\n");
-        helper.push_str("  pop cx\n");
-        helper.push_str("  pop bx\n");
-        helper.push_str("  pop es\n");
-        helper.push_str("  mov sp, bp\n");
-        helper.push_str("  pop bp\n");
-        helper.push_str("  ret\n");
-        self.trampolines.push(helper);
     }
 }
 
