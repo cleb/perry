@@ -439,6 +439,48 @@ impl X86Raw16Backend {
         }
     }
 
+    /// Returns true if `expr` is "simple" — meaning its evaluation by
+    /// `emit_expr_to_reg` emits exactly one `mov` instruction and clobbers
+    /// nothing outside the destination register. Used by
+    /// `emit_two_args_to_regs` to skip the push/pop save when neither arg
+    /// can collide with the other's destination.
+    fn is_simple_expr(expr: &perry_hir::Expr) -> bool {
+        use perry_hir::Expr::*;
+        matches!(
+            expr,
+            Integer(_) | Number(_) | Bool(_) | LocalGet(_)
+        )
+    }
+
+    /// Materialize two expression results into two distinct registers. When
+    /// at least one argument is simple (a literal or local read), this emits
+    /// straight `mov`s and skips the convoluted push-evaluate-pop pattern.
+    /// Only when both arguments are complex enough to potentially clobber AX
+    /// or BX during their own evaluation do we fall back to saving the first
+    /// on the stack.
+    fn emit_two_args_to_regs(
+        &mut self,
+        arg0: &perry_hir::Expr,
+        reg0: &str,
+        arg1: &perry_hir::Expr,
+        reg1: &str,
+    ) -> Result<()> {
+        debug_assert!(reg0 != reg1, "destination registers must differ");
+        if Self::is_simple_expr(arg1) {
+            self.emit_expr_to_reg(arg0, reg0)?;
+            self.emit_expr_to_reg(arg1, reg1)?;
+        } else if Self::is_simple_expr(arg0) {
+            self.emit_expr_to_reg(arg1, reg1)?;
+            self.emit_expr_to_reg(arg0, reg0)?;
+        } else {
+            self.emit_expr_to_reg(arg0, "ax")?;
+            self.asm.push_str("  push ax\n");
+            self.emit_expr_to_reg(arg1, reg1)?;
+            self.asm.push_str(&format!("  pop {reg0}\n"));
+        }
+        Ok(())
+    }
+
     fn emit_expr_to_reg(&mut self, expr: &perry_hir::Expr, reg: &str) -> Result<()> {
         match expr {
             perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => {
@@ -733,10 +775,7 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86PokeByte expects 2 arguments"));
                 }
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[1], "ax")?;
-                self.asm.push_str("  pop bx\n");
+                self.emit_two_args_to_regs(&args[0], "bx", &args[1], "ax")?;
                 self.asm.push_str("  mov BYTE PTR [bx], al\n");
                 Ok(())
             }
@@ -752,10 +791,7 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86PokeWord expects 2 arguments"));
                 }
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[1], "ax")?;
-                self.asm.push_str("  pop bx\n");
+                self.emit_two_args_to_regs(&args[0], "bx", &args[1], "ax")?;
                 self.asm.push_str("  mov WORD PTR [bx], ax\n");
                 Ok(())
             }
@@ -763,10 +799,7 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86PeekFar expects 2 arguments"));
                 }
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[1], "bx")?;
-                self.asm.push_str("  pop ax\n");
+                self.emit_two_args_to_regs(&args[0], "ax", &args[1], "bx")?;
                 self.asm.push_str("  push es\n");
                 self.asm.push_str("  mov es, ax\n");
                 self.asm.push_str("  mov al, BYTE PTR es:[bx]\n");
@@ -801,9 +834,9 @@ impl X86Raw16Backend {
                     self.asm
                         .push_str(&format!("  ljmp 0x{seg:x}, 0x{off:x}\n"));
                 } else {
-                    self.emit_expr_to_reg(&args[0], "ax")?;
-                    self.asm.push_str("  push ax\n");
-                    self.emit_expr_to_reg(&args[1], "ax")?;
+                    // Push seg then off (so retf pops IP=off, CS=seg).
+                    self.emit_two_args_to_regs(&args[0], "bx", &args[1], "ax")?;
+                    self.asm.push_str("  push bx\n");
                     self.asm.push_str("  push ax\n");
                     self.asm.push_str("  retf\n");
                 }
@@ -822,34 +855,6 @@ impl X86Raw16Backend {
                 self.emit_expr_to_reg(&args[0], "ax")?;
                 self.asm.push_str("  mov ds, ax\n");
                 self.asm.push_str("  mov es, ax\n");
-                Ok(())
-            }
-            "x86LaunchProgram" => {
-                // Atomic context switch into a user program. This is a
-                // primitive (not application logic decomposable into TS) because
-                // TS code itself depends on DS pointing at the kernel data
-                // segment: as soon as DS changes to the user segment, every
-                // subsequent kernel local-variable access reads from the wrong
-                // segment. The cli/DS/ES/SS:SP/sti/retf sequence therefore has
-                // to live in a single primitive that touches no DS-relative
-                // memory between switching DS and far-jumping out.
-                if args.len() != 2 {
-                    return Err(anyhow!("x86LaunchProgram expects (seg, off)"));
-                }
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[1], "ax")?;
-                self.asm.push_str("  pop bx\n");
-                // bx = seg, ax = off, both held in regs across the SS swap.
-                self.asm.push_str("  cli\n");
-                self.asm.push_str("  mov ds, bx\n");
-                self.asm.push_str("  mov es, bx\n");
-                self.asm.push_str("  mov ss, bx\n");
-                self.asm.push_str("  mov sp, 0xfffe\n");
-                self.asm.push_str("  push bx\n");
-                self.asm.push_str("  push ax\n");
-                self.asm.push_str("  sti\n");
-                self.asm.push_str("  retf\n");
                 Ok(())
             }
             "x86Hlt" => {

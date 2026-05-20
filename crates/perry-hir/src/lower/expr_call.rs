@@ -6094,7 +6094,6 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                         | "x86PokeFar"
                         | "x86FarJump"
                         | "x86SetSegments"
-                        | "x86LaunchProgram"
                         | "x86Cli"
                         | "x86Sti"
                         | "x86Hlt"
