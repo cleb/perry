@@ -439,48 +439,40 @@ impl X86Raw16Backend {
         }
     }
 
-    /// Returns true if `expr` is "simple" — meaning its evaluation by
-    /// `emit_expr_to_reg` emits exactly one `mov` instruction and clobbers
-    /// nothing outside the destination register. Used by
-    /// `emit_two_args_to_regs` to skip the push/pop save when neither arg
-    /// can collide with the other's destination.
-    fn is_simple_expr(expr: &perry_hir::Expr) -> bool {
-        use perry_hir::Expr::*;
-        matches!(
-            expr,
-            Integer(_) | Number(_) | Bool(_) | LocalGet(_)
-        )
-    }
-
-    /// Materialize two expression results into two distinct registers. When
-    /// at least one argument is simple (a literal or local read), this emits
-    /// straight `mov`s and skips the convoluted push-evaluate-pop pattern.
-    /// Only when both arguments are complex enough to potentially clobber AX
-    /// or BX during their own evaluation do we fall back to saving the first
-    /// on the stack.
-    fn emit_two_args_to_regs(
-        &mut self,
-        arg0: &perry_hir::Expr,
-        reg0: &str,
-        arg1: &perry_hir::Expr,
-        reg1: &str,
-    ) -> Result<()> {
-        debug_assert!(reg0 != reg1, "destination registers must differ");
-        if Self::is_simple_expr(arg1) {
-            self.emit_expr_to_reg(arg0, reg0)?;
-            self.emit_expr_to_reg(arg1, reg1)?;
-        } else if Self::is_simple_expr(arg0) {
-            self.emit_expr_to_reg(arg1, reg1)?;
-            self.emit_expr_to_reg(arg0, reg0)?;
-        } else {
-            self.emit_expr_to_reg(arg0, "ax")?;
-            self.asm.push_str("  push ax\n");
-            self.emit_expr_to_reg(arg1, reg1)?;
-            self.asm.push_str(&format!("  pop {reg0}\n"));
+    /// Save the listed scratch registers (excluding `dest`, which the caller
+    /// has already accepted as overwritten) onto the stack, returning the
+    /// list actually pushed in push-order. The companion `restore_scratch`
+    /// pops them in reverse.
+    ///
+    /// This is the foundation of the side-effect-free contract of
+    /// `emit_expr_to_reg`: every branch that uses scratch registers wraps
+    /// its body in `save_scratch` / `restore_scratch` so that, on return,
+    /// no general-purpose register other than `reg` has been modified.
+    fn save_scratch(&mut self, regs: &[&'static str], dest: &str) -> Vec<&'static str> {
+        let saved: Vec<&'static str> =
+            regs.iter().filter(|r| **r != dest).copied().collect();
+        for r in &saved {
+            self.asm.push_str(&format!("  push {r}\n"));
         }
-        Ok(())
+        saved
     }
 
+    fn restore_scratch(&mut self, saved: &[&'static str]) {
+        for r in saved.iter().rev() {
+            self.asm.push_str(&format!("  pop {r}\n"));
+        }
+    }
+
+    /// Evaluate `expr` and leave the result in `reg`. Guarantees that **no
+    /// other general-purpose register** is modified: every non-leaf branch
+    /// wraps its body in `save_scratch` / `restore_scratch` for the
+    /// registers it actually uses as scratch. Callers can therefore freely
+    /// chain `emit_expr_to_reg(a, "bx"); emit_expr_to_reg(b, "ax")` without
+    /// worrying that the second call's scratch usage will clobber the
+    /// first call's result.
+    ///
+    /// (Leaf branches — `Integer`, `Number`, `Bool`, `LocalGet` — emit a
+    /// single `mov` and need no save/restore.)
     fn emit_expr_to_reg(&mut self, expr: &perry_hir::Expr, reg: &str) -> Result<()> {
         match expr {
             perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => {
@@ -512,10 +504,19 @@ impl X86Raw16Backend {
                 Ok(())
             }
             perry_hir::Expr::Binary { op, left, right } => {
+                let mut clobbers: Vec<&'static str> = vec!["ax", "bx"];
+                match op {
+                    perry_hir::BinaryOp::Shl
+                    | perry_hir::BinaryOp::Shr
+                    | perry_hir::BinaryOp::UShr => clobbers.push("cx"),
+                    perry_hir::BinaryOp::Mul
+                    | perry_hir::BinaryOp::Div
+                    | perry_hir::BinaryOp::Mod => clobbers.push("dx"),
+                    _ => {}
+                }
+                let saved = self.save_scratch(&clobbers, reg);
                 self.emit_expr_to_reg(left, "ax")?;
-                self.asm.push_str("  push ax\n");
                 self.emit_expr_to_reg(right, "bx")?;
-                self.asm.push_str("  pop ax\n");
                 let instr = match op {
                     perry_hir::BinaryOp::Add => "add",
                     perry_hir::BinaryOp::Sub => "sub",
@@ -528,6 +529,7 @@ impl X86Raw16Backend {
                         if reg != "ax" {
                             self.asm.push_str(&format!("  mov {reg}, ax\n"));
                         }
+                        self.restore_scratch(&saved);
                         return Ok(());
                     }
                     perry_hir::BinaryOp::Shr => {
@@ -536,6 +538,7 @@ impl X86Raw16Backend {
                         if reg != "ax" {
                             self.asm.push_str(&format!("  mov {reg}, ax\n"));
                         }
+                        self.restore_scratch(&saved);
                         return Ok(());
                     }
                     perry_hir::BinaryOp::UShr => {
@@ -544,6 +547,7 @@ impl X86Raw16Backend {
                         if reg != "ax" {
                             self.asm.push_str(&format!("  mov {reg}, ax\n"));
                         }
+                        self.restore_scratch(&saved);
                         return Ok(());
                     }
                     perry_hir::BinaryOp::Mul => {
@@ -551,6 +555,7 @@ impl X86Raw16Backend {
                         if reg != "ax" {
                             self.asm.push_str(&format!("  mov {reg}, ax\n"));
                         }
+                        self.restore_scratch(&saved);
                         return Ok(());
                     }
                     perry_hir::BinaryOp::Div => {
@@ -559,6 +564,7 @@ impl X86Raw16Backend {
                         if reg != "ax" {
                             self.asm.push_str(&format!("  mov {reg}, ax\n"));
                         }
+                        self.restore_scratch(&saved);
                         return Ok(());
                     }
                     perry_hir::BinaryOp::Mod => {
@@ -568,6 +574,7 @@ impl X86Raw16Backend {
                         if reg != "ax" {
                             self.asm.push_str(&format!("  mov {reg}, ax\n"));
                         }
+                        self.restore_scratch(&saved);
                         return Ok(());
                     }
                     other => {
@@ -581,9 +588,11 @@ impl X86Raw16Backend {
                 if reg != "ax" {
                     self.asm.push_str(&format!("  mov {reg}, ax\n"));
                 }
+                self.restore_scratch(&saved);
                 Ok(())
             }
             perry_hir::Expr::Unary { op, operand } => {
+                let saved = self.save_scratch(&["ax"], reg);
                 self.emit_expr_to_reg(operand, "ax")?;
                 match op {
                     perry_hir::UnaryOp::Neg => self.asm.push_str("  neg ax\n"),
@@ -598,13 +607,17 @@ impl X86Raw16Backend {
                 if reg != "ax" {
                     self.asm.push_str(&format!("  mov {reg}, ax\n"));
                 }
+                self.restore_scratch(&saved);
                 Ok(())
             }
             perry_hir::Expr::X86Interrupt { .. } => {
+                let saved =
+                    self.save_scratch(&["ax", "bx", "cx", "dx", "si", "di"], reg);
                 self.emit_x86_interrupt(expr)?;
                 if reg != "ax" {
                     self.asm.push_str(&format!("  mov {reg}, ax\n"));
                 }
+                self.restore_scratch(&saved);
                 Ok(())
             }
             perry_hir::Expr::NativeMethodCall {
@@ -613,17 +626,23 @@ impl X86Raw16Backend {
                 args,
                 ..
             } if module == "__x86_raw" => {
+                let saved =
+                    self.save_scratch(&["ax", "bx", "cx", "dx", "si", "di"], reg);
                 self.emit_x86_raw_call(method, args)?;
                 if reg != "ax" {
                     self.asm.push_str(&format!("  mov {reg}, ax\n"));
                 }
+                self.restore_scratch(&saved);
                 Ok(())
             }
             perry_hir::Expr::Call { callee, args, .. } => {
+                let saved =
+                    self.save_scratch(&["ax", "bx", "cx", "dx", "si", "di"], reg);
                 self.emit_call(callee, args)?;
                 if reg != "ax" {
                     self.asm.push_str(&format!("  mov {reg}, ax\n"));
                 }
+                self.restore_scratch(&saved);
                 Ok(())
             }
             other => Err(anyhow!(
@@ -637,9 +656,7 @@ impl X86Raw16Backend {
         match expr {
             perry_hir::Expr::Compare { op, left, right } => {
                 self.emit_expr_to_reg(left, "ax")?;
-                self.asm.push_str("  push ax\n");
                 self.emit_expr_to_reg(right, "bx")?;
-                self.asm.push_str("  pop ax\n");
                 self.asm.push_str("  cmp ax, bx\n");
                 let jump = match op {
                     perry_hir::CompareOp::Eq | perry_hir::CompareOp::LooseEq => "jne",
@@ -704,27 +721,23 @@ impl X86Raw16Backend {
         else {
             return Err(anyhow!("emit_x86_interrupt called on non-interrupt expr"));
         };
+        // `emit_expr_to_reg` is contractually side-effect-free on every
+        // register other than its destination, so we can evaluate each arg
+        // straight into its final register without the AX-and-push juggling
+        // the old implementation used. AX comes last because we have no
+        // separate scratch for the optional ES segment value and want to
+        // avoid carrying the ES temporary across the AX evaluation.
         if let Some(es_expr) = es {
             self.emit_expr_to_reg(es_expr, "ax")?;
             self.asm.push_str("  push es\n");
             self.asm.push_str("  mov es, ax\n");
         }
-        self.emit_expr_to_reg(di, "ax")?;
-        self.asm.push_str("  push ax\n");
-        self.emit_expr_to_reg(si, "ax")?;
-        self.asm.push_str("  push ax\n");
-        self.emit_expr_to_reg(dx, "ax")?;
-        self.asm.push_str("  push ax\n");
-        self.emit_expr_to_reg(cx, "ax")?;
-        self.asm.push_str("  push ax\n");
-        self.emit_expr_to_reg(bx, "ax")?;
-        self.asm.push_str("  push ax\n");
+        self.emit_expr_to_reg(di, "di")?;
+        self.emit_expr_to_reg(si, "si")?;
+        self.emit_expr_to_reg(dx, "dx")?;
+        self.emit_expr_to_reg(cx, "cx")?;
+        self.emit_expr_to_reg(bx, "bx")?;
         self.emit_expr_to_reg(ax, "ax")?;
-        self.asm.push_str("  pop bx\n");
-        self.asm.push_str("  pop cx\n");
-        self.asm.push_str("  pop dx\n");
-        self.asm.push_str("  pop si\n");
-        self.asm.push_str("  pop di\n");
         self.asm.push_str(&format!("  int 0x{int_no:02x}\n"));
         if es.is_some() {
             self.asm.push_str("  pop es\n");
@@ -775,7 +788,8 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86PokeByte expects 2 arguments"));
                 }
-                self.emit_two_args_to_regs(&args[0], "bx", &args[1], "ax")?;
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.emit_expr_to_reg(&args[1], "ax")?;
                 self.asm.push_str("  mov BYTE PTR [bx], al\n");
                 Ok(())
             }
@@ -791,7 +805,8 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86PokeWord expects 2 arguments"));
                 }
-                self.emit_two_args_to_regs(&args[0], "bx", &args[1], "ax")?;
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.emit_expr_to_reg(&args[1], "ax")?;
                 self.asm.push_str("  mov WORD PTR [bx], ax\n");
                 Ok(())
             }
@@ -799,7 +814,8 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86PeekFar expects 2 arguments"));
                 }
-                self.emit_two_args_to_regs(&args[0], "ax", &args[1], "bx")?;
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.emit_expr_to_reg(&args[1], "bx")?;
                 self.asm.push_str("  push es\n");
                 self.asm.push_str("  mov es, ax\n");
                 self.asm.push_str("  mov al, BYTE PTR es:[bx]\n");
@@ -811,13 +827,9 @@ impl X86Raw16Backend {
                 if args.len() != 3 {
                     return Err(anyhow!("x86PokeFar expects 3 arguments"));
                 }
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
-                self.emit_expr_to_reg(&args[1], "ax")?;
-                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[0], "cx")?;
+                self.emit_expr_to_reg(&args[1], "bx")?;
                 self.emit_expr_to_reg(&args[2], "ax")?;
-                self.asm.push_str("  pop bx\n");
-                self.asm.push_str("  pop cx\n");
                 self.asm.push_str("  push es\n");
                 self.asm.push_str("  mov es, cx\n");
                 self.asm.push_str("  mov BYTE PTR es:[bx], al\n");
@@ -835,7 +847,8 @@ impl X86Raw16Backend {
                         .push_str(&format!("  ljmp 0x{seg:x}, 0x{off:x}\n"));
                 } else {
                     // Push seg then off (so retf pops IP=off, CS=seg).
-                    self.emit_two_args_to_regs(&args[0], "bx", &args[1], "ax")?;
+                    self.emit_expr_to_reg(&args[0], "bx")?;
+                    self.emit_expr_to_reg(&args[1], "ax")?;
                     self.asm.push_str("  push bx\n");
                     self.asm.push_str("  push ax\n");
                     self.asm.push_str("  retf\n");
@@ -951,10 +964,8 @@ impl X86Raw16Backend {
                 if args.len() != 2 {
                     return Err(anyhow!("x86OutB expects (port, value)"));
                 }
-                self.emit_expr_to_reg(&args[0], "ax")?;
-                self.asm.push_str("  push ax\n");
+                self.emit_expr_to_reg(&args[0], "dx")?;
                 self.emit_expr_to_reg(&args[1], "ax")?;
-                self.asm.push_str("  pop dx\n");
                 self.asm.push_str("  out dx, al\n");
                 Ok(())
             }
