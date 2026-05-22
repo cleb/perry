@@ -136,6 +136,17 @@ struct X86Raw16Backend {
     next_string: usize,
     break_labels: Vec<String>,
     continue_labels: Vec<String>,
+    /// Lazily-allocated 43-byte Disk Transfer Area used by ts-os.findFirst /
+    /// findNext. Allocated on first use so programs that never search the
+    /// directory don't pay the bytes. The layout follows real MS-DOS:
+    ///   0x00-0x14: kernel-private search state (unused — kernel keeps the
+    ///              cursor in its own scratch).
+    ///   0x15:     file attribute byte.
+    ///   0x16-0x17:file time.
+    ///   0x18-0x19:file date.
+    ///   0x1A-0x1D:32-bit file size.
+    ///   0x1E-0x2A:ASCIIZ filename in 8.3 form (trailing NUL).
+    dta_label: Option<String>,
 }
 
 impl X86Raw16Backend {
@@ -156,7 +167,18 @@ impl X86Raw16Backend {
             next_string: 0,
             break_labels: Vec::new(),
             continue_labels: Vec::new(),
+            dta_label: None,
         }
+    }
+
+    fn get_or_allocate_dta(&mut self) -> String {
+        if let Some(label) = &self.dta_label {
+            return label.clone();
+        }
+        let bytes: Vec<u8> = vec![0; 43];
+        let label = self.add_raw_bytes(&bytes);
+        self.dta_label = Some(label.clone());
+        label
     }
 
     fn finish(mut self) -> String {
@@ -291,7 +313,9 @@ impl X86Raw16Backend {
             }
             perry_hir::Stmt::Return(value) => {
                 if let Some(expr) = value {
-                    self.emit_expr_to_reg(expr, "ax")?;
+                    if !matches!(expr, perry_hir::Expr::Undefined) {
+                        self.emit_expr_to_reg(expr, "ax")?;
+                    }
                 }
                 if let Some(fn_name) = self.current_function.clone() {
                     self.asm
@@ -428,6 +452,12 @@ impl X86Raw16Backend {
                 args,
                 ..
             } if module == "__x86_raw" => self.emit_x86_raw_call(method, args),
+            perry_hir::Expr::NativeMethodCall {
+                module,
+                method,
+                args,
+                ..
+            } if module == "ts-os" => self.emit_ts_os_call(method, args),
             perry_hir::Expr::Call { callee, args, .. } => {
                 self.emit_call(callee, args)?;
                 Ok(())
@@ -475,6 +505,17 @@ impl X86Raw16Backend {
     /// single `mov` and need no save/restore.)
     fn emit_expr_to_reg(&mut self, expr: &perry_hir::Expr, reg: &str) -> Result<()> {
         match expr {
+            perry_hir::Expr::Undefined => {
+                self.asm.push_str(&format!("  xor {reg}, {reg}\n"));
+                Ok(())
+            }
+            perry_hir::Expr::String(s) => {
+                let mut bytes = s.as_bytes().to_vec();
+                bytes.push(0);
+                let label = self.add_raw_bytes(&bytes);
+                self.asm.push_str(&format!("  mov {reg}, offset {label}\n"));
+                Ok(())
+            }
             perry_hir::Expr::Integer(n) if (0..=u16::MAX as i64).contains(n) => {
                 self.asm
                     .push_str(&format!("  mov {reg}, 0x{:04x}\n", *n as u16));
@@ -635,6 +676,21 @@ impl X86Raw16Backend {
                 self.restore_scratch(&saved);
                 Ok(())
             }
+            perry_hir::Expr::NativeMethodCall {
+                module,
+                method,
+                args,
+                ..
+            } if module == "ts-os" => {
+                let saved =
+                    self.save_scratch(&["ax", "bx", "cx", "dx", "si", "di"], reg);
+                self.emit_ts_os_call(method, args)?;
+                if reg != "ax" {
+                    self.asm.push_str(&format!("  mov {reg}, ax\n"));
+                }
+                self.restore_scratch(&saved);
+                Ok(())
+            }
             perry_hir::Expr::Call { callee, args, .. } => {
                 let saved =
                     self.save_scratch(&["ax", "bx", "cx", "dx", "si", "di"], reg);
@@ -646,7 +702,8 @@ impl X86Raw16Backend {
                 Ok(())
             }
             other => Err(anyhow!(
-                "x86 raw 16-bit backend requires a 16-bit value expression, got: {:?}",
+                "x86 raw 16-bit backend requires a 16-bit value expression in {:?}, got: {:?}",
+                self.current_function,
                 other
             )),
         }
@@ -655,6 +712,11 @@ impl X86Raw16Backend {
     fn emit_condition_jump_false(&mut self, expr: &perry_hir::Expr, target: &str) -> Result<()> {
         match expr {
             perry_hir::Expr::Compare { op, left, right } => {
+                if matches!(left.as_ref(), perry_hir::Expr::String(_))
+                    || matches!(right.as_ref(), perry_hir::Expr::String(_))
+                {
+                    return self.emit_string_compare_jump_false(op, left, right, target);
+                }
                 self.emit_expr_to_reg(left, "ax")?;
                 self.emit_expr_to_reg(right, "bx")?;
                 self.asm.push_str("  cmp ax, bx\n");
@@ -676,6 +738,59 @@ impl X86Raw16Backend {
                 Ok(())
             }
         }
+    }
+
+    fn emit_string_compare_jump_false(
+        &mut self,
+        op: &perry_hir::CompareOp,
+        left: &perry_hir::Expr,
+        right: &perry_hir::Expr,
+        target: &str,
+    ) -> Result<()> {
+        match op {
+            perry_hir::CompareOp::Eq
+            | perry_hir::CompareOp::LooseEq
+            | perry_hir::CompareOp::Ne
+            | perry_hir::CompareOp::LooseNe => {}
+            other => {
+                return Err(anyhow!(
+                    "x86 raw 16-bit backend only supports ==/!= string comparisons, got {:?}",
+                    other
+                ))
+            }
+        }
+
+        let not_equal = self.label("strcmp_ne");
+        let equal = self.label("strcmp_eq");
+        let after = self.label("strcmp_after");
+        let loop_label = self.label("strcmp_loop");
+        self.emit_expr_to_reg(left, "si")?;
+        self.emit_expr_to_reg(right, "di")?;
+        self.asm.push_str(&format!("{loop_label}:\n"));
+        self.asm.push_str("  mov al, BYTE PTR [si]\n");
+        self.asm.push_str("  mov ah, BYTE PTR [di]\n");
+        self.asm.push_str("  cmp al, ah\n");
+        self.asm.push_str(&format!("  jne {not_equal}\n"));
+        self.asm.push_str("  cmp al, 0\n");
+        self.asm.push_str(&format!("  je {equal}\n"));
+        self.asm.push_str("  inc si\n");
+        self.asm.push_str("  inc di\n");
+        self.asm.push_str(&format!("  jmp {loop_label}\n"));
+        self.asm.push_str(&format!("{not_equal}:\n"));
+        match op {
+            perry_hir::CompareOp::Eq | perry_hir::CompareOp::LooseEq => {
+                self.asm.push_str(&format!("  jmp {target}\n"));
+                self.asm.push_str(&format!("{equal}:\n"));
+            }
+            perry_hir::CompareOp::Ne | perry_hir::CompareOp::LooseNe => {
+                self.asm.push_str(&format!("  jmp {after}\n"));
+                self.asm.push_str(&format!("{equal}:\n"));
+                self.asm.push_str(&format!("  jmp {target}\n"));
+                self.asm.push_str(&format!("{after}:\n"));
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     fn emit_call(&mut self, callee: &perry_hir::Expr, args: &[perry_hir::Expr]) -> Result<()> {
@@ -970,6 +1085,147 @@ impl X86Raw16Backend {
                 Ok(())
             }
             _ => Err(anyhow!("unknown x86 raw backend primitive: {method}")),
+        }
+    }
+
+    fn emit_ts_os_call(&mut self, method: &str, args: &[perry_hir::Expr]) -> Result<()> {
+        match method {
+            "print" => {
+                // Standard DOS write-to-handle (INT 21h AH=40h) on stdout
+                // (BX=1). The length is computed at runtime by walking the
+                // NUL-terminated string buffer that string literals and
+                // `readLine` produce, so callers pass plain TypeScript
+                // strings.
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.print expects one string argument"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                let loop_lbl = self.label("print_strlen");
+                let done_lbl = self.label("print_strlen_done");
+                self.asm.push_str("  mov si, dx\n");
+                self.asm.push_str("  xor cx, cx\n");
+                self.asm.push_str(&format!("{loop_lbl}:\n"));
+                self.asm.push_str("  mov al, BYTE PTR [si]\n");
+                self.asm.push_str("  cmp al, 0\n");
+                self.asm.push_str(&format!("  je {done_lbl}\n"));
+                self.asm.push_str("  inc si\n");
+                self.asm.push_str("  inc cx\n");
+                self.asm.push_str(&format!("  jmp {loop_lbl}\n"));
+                self.asm.push_str(&format!("{done_lbl}:\n"));
+                self.asm.push_str("  mov bx, 1\n");
+                self.asm.push_str("  mov ah, 0x40\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "printChar" => {
+                // INT 21h AH=02h, DL=character. Convenient for building
+                // output a glyph at a time (e.g. user-mode decimal printing
+                // in COMMAND.COM).
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.printChar expects one character"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  and dx, 0x00ff\n");
+                self.asm.push_str("  mov ah, 0x02\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "readLine" => {
+                // INT 21h AH=0Ah buffered input. Allocates a 130-byte
+                // buffer (max=126 + count + 126 chars + final NUL slot),
+                // calls the service, then NUL-terminates the data so the
+                // caller can treat it as a regular TypeScript string.
+                if !args.is_empty() {
+                    return Err(anyhow!("ts-os.readLine expects no arguments"));
+                }
+                let mut bytes = Vec::with_capacity(130);
+                bytes.push(126);
+                bytes.resize(130, 0);
+                let label = self.add_raw_bytes(&bytes);
+                self.asm.push_str(&format!("  mov dx, offset {label}\n"));
+                self.asm.push_str(&format!("  mov BYTE PTR [{label}], 126\n"));
+                self.asm.push_str(&format!("  mov BYTE PTR [{label}+1], 0\n"));
+                self.asm.push_str("  mov ax, 0x0a00\n");
+                self.asm.push_str("  int 0x21\n");
+                self.asm.push_str("  xor bx, bx\n");
+                self.asm.push_str(&format!("  mov bl, BYTE PTR [{label}+1]\n"));
+                self.asm.push_str(&format!("  mov BYTE PTR [bx+{label}+2], 0\n"));
+                self.asm.push_str(&format!("  mov ax, offset {label}+2\n"));
+                Ok(())
+            }
+            "findFirst" => {
+                // Standard MS-DOS directory enumeration. Allocate the
+                // program-wide DTA on first use, point INT 21h AH=1Ah at
+                // it, then INT 21h AH=4Eh with the user's pattern. The
+                // kernel fills DTA+0x1A (size) and DTA+0x1E (ASCIIZ name)
+                // and writes a single NUL at DTA+0x1E when no entries
+                // match — both of which the caller observes by looking at
+                // the returned name pointer.
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.findFirst expects (pattern)"));
+                }
+                let dta = self.get_or_allocate_dta();
+                self.asm.push_str(&format!("  mov dx, offset {dta}\n"));
+                self.asm.push_str("  mov ah, 0x1a\n");
+                self.asm.push_str("  int 0x21\n");
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  xor cx, cx\n");
+                self.asm.push_str("  mov ah, 0x4e\n");
+                self.asm.push_str("  int 0x21\n");
+                self.asm.push_str(&format!("  mov ax, offset {dta}\n"));
+                self.asm.push_str("  add ax, 0x1e\n");
+                Ok(())
+            }
+            "findNext" => {
+                // INT 21h AH=4Fh. The kernel keeps its own per-program
+                // cursor, so we just call the service and return the same
+                // DTA filename pointer.
+                if !args.is_empty() {
+                    return Err(anyhow!("ts-os.findNext expects no arguments"));
+                }
+                let dta = self.get_or_allocate_dta();
+                self.asm.push_str("  mov ah, 0x4f\n");
+                self.asm.push_str("  int 0x21\n");
+                self.asm.push_str(&format!("  mov ax, offset {dta}\n"));
+                self.asm.push_str("  add ax, 0x1e\n");
+                Ok(())
+            }
+            "findSize" => {
+                // Read the low word of the size that the kernel wrote at
+                // DTA+0x1A in the most recent findFirst/findNext call. The
+                // DTA stores a 32-bit size; we only return the low 16 bits
+                // (good for any file that fits on a single floppy).
+                if !args.is_empty() {
+                    return Err(anyhow!("ts-os.findSize expects no arguments"));
+                }
+                let dta = self.get_or_allocate_dta();
+                self.asm.push_str(&format!("  mov ax, WORD PTR [{dta}+0x1a]\n"));
+                Ok(())
+            }
+            "exec" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.exec expects (programName)"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  mov ax, 0x4b00\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "exit" => {
+                if args.len() > 1 {
+                    return Err(anyhow!("ts-os.exit expects zero or one argument"));
+                }
+                if let Some(code) = args.first() {
+                    self.emit_expr_to_reg(code, "ax")?;
+                    self.asm.push_str("  and ax, 0x00ff\n");
+                    self.asm.push_str("  or ax, 0x4c00\n");
+                } else {
+                    self.asm.push_str("  mov ax, 0x4c00\n");
+                }
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            _ => Err(anyhow!("unknown ts-os native method: {method}")),
         }
     }
 }
