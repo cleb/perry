@@ -147,6 +147,14 @@ struct X86Raw16Backend {
     ///   0x1A-0x1D:32-bit file size.
     ///   0x1E-0x2A:ASCIIZ filename in 8.3 form (trailing NUL).
     dta_label: Option<String>,
+    /// Lazily-allocated 65-byte buffer for ts-os.cwd (AH=47h writes up
+    /// to 64 chars plus the NUL terminator).
+    cwd_buf_label: Option<String>,
+    /// Lazily-allocated 512-byte buffer shared by ts-os.readToBuf /
+    /// writeFromBuf. Both methods point INT 21h AH=3Fh/40h at this
+    /// address, so the caller never has to allocate buffer space in
+    /// user TypeScript.
+    io_buf_label: Option<String>,
 }
 
 impl X86Raw16Backend {
@@ -168,6 +176,8 @@ impl X86Raw16Backend {
             break_labels: Vec::new(),
             continue_labels: Vec::new(),
             dta_label: None,
+            cwd_buf_label: None,
+            io_buf_label: None,
         }
     }
 
@@ -178,6 +188,26 @@ impl X86Raw16Backend {
         let bytes: Vec<u8> = vec![0; 43];
         let label = self.add_raw_bytes(&bytes);
         self.dta_label = Some(label.clone());
+        label
+    }
+
+    fn get_or_allocate_cwd_buf(&mut self) -> String {
+        if let Some(label) = &self.cwd_buf_label {
+            return label.clone();
+        }
+        let bytes: Vec<u8> = vec![0; 65];
+        let label = self.add_raw_bytes(&bytes);
+        self.cwd_buf_label = Some(label.clone());
+        label
+    }
+
+    fn get_or_allocate_io_buf(&mut self) -> String {
+        if let Some(label) = &self.io_buf_label {
+            return label.clone();
+        }
+        let bytes: Vec<u8> = vec![0; 512];
+        let label = self.add_raw_bytes(&bytes);
+        self.io_buf_label = Some(label.clone());
         label
     }
 
@@ -1223,6 +1253,140 @@ impl X86Raw16Backend {
                     self.asm.push_str("  mov ax, 0x4c00\n");
                 }
                 self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "mkdir" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.mkdir expects (path)"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  mov ah, 0x39\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "chdir" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.chdir expects (path)"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  mov ah, 0x3b\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "cwd" => {
+                // INT 21h AH=47h: DL=drive (0=default), DS:SI = 64-byte
+                // destination buffer. Returns ASCIIZ path without drive
+                // letter and without leading backslash, matching real
+                // MS-DOS. We hand out a per-program 65-byte buffer the
+                // backend allocates lazily and return its address so the
+                // caller can pass it to tsos.print.
+                if !args.is_empty() {
+                    return Err(anyhow!("ts-os.cwd expects no arguments"));
+                }
+                let label = self.get_or_allocate_cwd_buf();
+                self.asm.push_str(&format!("  mov si, offset {label}\n"));
+                self.asm.push_str("  xor dl, dl\n");
+                self.asm.push_str("  mov ah, 0x47\n");
+                self.asm.push_str("  int 0x21\n");
+                self.asm.push_str(&format!("  mov ax, offset {label}\n"));
+                Ok(())
+            }
+            "openRead" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.openRead expects (path)"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                self.asm.push_str("  mov ax, 0x3d00\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "openWrite" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.openWrite expects (path)"));
+                }
+                self.emit_expr_to_reg(&args[0], "dx")?;
+                // AH=3Ch with CX=0x20 (archive attribute).
+                self.asm.push_str("  mov cx, 0x0020\n");
+                self.asm.push_str("  mov ah, 0x3c\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "close" => {
+                if args.len() != 1 {
+                    return Err(anyhow!("ts-os.close expects (handle)"));
+                }
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.asm.push_str("  mov ah, 0x3e\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "readToBuf" => {
+                // Reads up to `max` bytes into the per-program I/O
+                // buffer. Returns AX = bytes actually read (0 = EOF).
+                // The caller can immediately call writeFromBuf to send
+                // the same bytes elsewhere.
+                if args.len() != 2 {
+                    return Err(anyhow!("ts-os.readToBuf expects (handle, maxBytes)"));
+                }
+                let buf = self.get_or_allocate_io_buf();
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.emit_expr_to_reg(&args[1], "cx")?;
+                self.asm.push_str(&format!("  mov dx, offset {buf}\n"));
+                self.asm.push_str("  mov ah, 0x3f\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "writeFromBuf" => {
+                if args.len() != 2 {
+                    return Err(anyhow!("ts-os.writeFromBuf expects (handle, byteCount)"));
+                }
+                let buf = self.get_or_allocate_io_buf();
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.emit_expr_to_reg(&args[1], "cx")?;
+                self.asm.push_str(&format!("  mov dx, offset {buf}\n"));
+                self.asm.push_str("  mov ah, 0x40\n");
+                self.asm.push_str("  int 0x21\n");
+                Ok(())
+            }
+            "bufByte" => {
+                // Read the byte at `str + index`. Treats the string
+                // pointer like a NUL-terminated character buffer; the
+                // call site is morally `str.charCodeAt(index)`.
+                if args.len() != 2 {
+                    return Err(anyhow!("ts-os.bufByte expects (str, index)"));
+                }
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.emit_expr_to_reg(&args[1], "ax")?;
+                self.asm.push_str("  add bx, ax\n");
+                self.asm.push_str("  xor ax, ax\n");
+                self.asm.push_str("  mov al, BYTE PTR [bx]\n");
+                Ok(())
+            }
+            "bufSetByte" => {
+                // Write `value` to `str + index`. Lets the shell
+                // terminate readLine's buffer at a space to split
+                // tokens without copying.
+                if args.len() != 3 {
+                    return Err(anyhow!("ts-os.bufSetByte expects (str, index, value)"));
+                }
+                self.emit_expr_to_reg(&args[0], "bx")?;
+                self.emit_expr_to_reg(&args[1], "cx")?;
+                self.emit_expr_to_reg(&args[2], "ax")?;
+                self.asm.push_str("  add bx, cx\n");
+                self.asm.push_str("  mov BYTE PTR [bx], al\n");
+                Ok(())
+            }
+            "bufSlice" => {
+                // Return a string pointing at `str + index`. Both
+                // pointers walk the same underlying NUL-terminated
+                // buffer, so callers can pass the slice to print,
+                // openRead, etc.
+                if args.len() != 2 {
+                    return Err(anyhow!("ts-os.bufSlice expects (str, index)"));
+                }
+                self.emit_expr_to_reg(&args[0], "ax")?;
+                self.emit_expr_to_reg(&args[1], "bx")?;
+                self.asm.push_str("  add ax, bx\n");
                 Ok(())
             }
             _ => Err(anyhow!("unknown ts-os native method: {method}")),
