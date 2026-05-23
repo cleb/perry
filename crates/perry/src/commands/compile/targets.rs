@@ -481,7 +481,7 @@ impl X86Raw16Backend {
                 method,
                 args,
                 ..
-            } if module == "__x86_raw" => self.emit_x86_raw_call(method, args),
+            } if module == "x86bin" => self.emit_x86bin_call(method, args),
             perry_hir::Expr::NativeMethodCall {
                 module,
                 method,
@@ -696,10 +696,10 @@ impl X86Raw16Backend {
                 method,
                 args,
                 ..
-            } if module == "__x86_raw" => {
+            } if module == "x86bin" => {
                 let saved =
                     self.save_scratch(&["ax", "bx", "cx", "dx", "si", "di"], reg);
-                self.emit_x86_raw_call(method, args)?;
+                self.emit_x86bin_call(method, args)?;
                 if reg != "ax" {
                     self.asm.push_str(&format!("  mov {reg}, ax\n"));
                 }
@@ -890,11 +890,51 @@ impl X86Raw16Backend {
         Ok(())
     }
 
-    fn emit_x86_raw_call(&mut self, method: &str, args: &[perry_hir::Expr]) -> Result<()> {
+    fn emit_x86bin_call(&mut self, method: &str, args: &[perry_hir::Expr]) -> Result<()> {
         match method {
-            "x86Asm" => {
+            "interrupt" => {
+                // Synthesize an Expr::X86Interrupt and reuse the existing
+                // emitter. The HIR lowering already validated arg count
+                // and turned the int_no literal into a u8, so reaching
+                // this case via x86bin.<other>() would be a backend bug.
+                if args.len() != 7 && args.len() != 8 {
+                    return Err(anyhow!(
+                        "x86bin.interrupt expects 7 arguments (intNo, ax, bx, cx, dx, si, di) or 8 (… plus es)"
+                    ));
+                }
+                let int_no = match &args[0] {
+                    perry_hir::Expr::Integer(n) if (0..=255).contains(n) => *n as u8,
+                    perry_hir::Expr::Number(n)
+                        if n.fract() == 0.0 && (0.0..=255.0).contains(n) =>
+                    {
+                        *n as u8
+                    }
+                    _ => {
+                        return Err(anyhow!(
+                            "x86bin.interrupt's interrupt number must be a 0..255 integer literal"
+                        ))
+                    }
+                };
+                let es = if args.len() == 8 {
+                    Some(Box::new(args[7].clone()))
+                } else {
+                    None
+                };
+                let synth = perry_hir::Expr::X86Interrupt {
+                    int_no,
+                    ax: Box::new(args[1].clone()),
+                    bx: Box::new(args[2].clone()),
+                    cx: Box::new(args[3].clone()),
+                    dx: Box::new(args[4].clone()),
+                    si: Box::new(args[5].clone()),
+                    di: Box::new(args[6].clone()),
+                    es,
+                };
+                self.emit_x86_interrupt(&synth)
+            }
+            "asm" => {
                 let Some(perry_hir::Expr::String(asm)) = args.first() else {
-                    return Err(anyhow!("x86Asm expects one string literal argument"));
+                    return Err(anyhow!("x86bin.asm expects one string literal argument"));
                 };
                 for line in asm.lines() {
                     self.asm.push_str("  ");
@@ -903,61 +943,61 @@ impl X86Raw16Backend {
                 }
                 Ok(())
             }
-            "x86Label" => {
+            "label" => {
                 let Some(perry_hir::Expr::String(label)) = args.first() else {
-                    return Err(anyhow!("x86Label expects one string literal argument"));
+                    return Err(anyhow!("x86bin.label expects one string literal argument"));
                 };
                 validate_x86_label(label)?;
                 self.asm.push_str(label);
                 self.asm.push_str(":\n");
                 Ok(())
             }
-            "x86Jump" => {
+            "jump" => {
                 let Some(perry_hir::Expr::String(label)) = args.first() else {
-                    return Err(anyhow!("x86Jump expects one string literal argument"));
+                    return Err(anyhow!("x86bin.jump expects one string literal argument"));
                 };
                 validate_x86_label(label)?;
                 self.asm.push_str(&format!("  jmp {label}\n"));
                 Ok(())
             }
-            "x86PeekByte" => {
+            "peekByte" => {
                 if args.len() != 1 {
-                    return Err(anyhow!("x86PeekByte expects 1 argument"));
+                    return Err(anyhow!("x86bin.peekByte expects 1 argument"));
                 }
                 self.emit_expr_to_reg(&args[0], "bx")?;
                 self.asm.push_str("  mov al, [bx]\n");
                 self.asm.push_str("  xor ah, ah\n");
                 Ok(())
             }
-            "x86PokeByte" => {
+            "pokeByte" => {
                 if args.len() != 2 {
-                    return Err(anyhow!("x86PokeByte expects 2 arguments"));
+                    return Err(anyhow!("x86bin.pokeByte expects 2 arguments"));
                 }
                 self.emit_expr_to_reg(&args[0], "bx")?;
                 self.emit_expr_to_reg(&args[1], "ax")?;
                 self.asm.push_str("  mov BYTE PTR [bx], al\n");
                 Ok(())
             }
-            "x86PeekWord" => {
+            "peekWord" => {
                 if args.len() != 1 {
-                    return Err(anyhow!("x86PeekWord expects 1 argument"));
+                    return Err(anyhow!("x86bin.peekWord expects 1 argument"));
                 }
                 self.emit_expr_to_reg(&args[0], "bx")?;
                 self.asm.push_str("  mov ax, WORD PTR [bx]\n");
                 Ok(())
             }
-            "x86PokeWord" => {
+            "pokeWord" => {
                 if args.len() != 2 {
-                    return Err(anyhow!("x86PokeWord expects 2 arguments"));
+                    return Err(anyhow!("x86bin.pokeWord expects 2 arguments"));
                 }
                 self.emit_expr_to_reg(&args[0], "bx")?;
                 self.emit_expr_to_reg(&args[1], "ax")?;
                 self.asm.push_str("  mov WORD PTR [bx], ax\n");
                 Ok(())
             }
-            "x86PeekFar" => {
+            "peekFar" => {
                 if args.len() != 2 {
-                    return Err(anyhow!("x86PeekFar expects 2 arguments"));
+                    return Err(anyhow!("x86bin.peekFar expects 2 arguments"));
                 }
                 self.emit_expr_to_reg(&args[0], "ax")?;
                 self.emit_expr_to_reg(&args[1], "bx")?;
@@ -968,9 +1008,9 @@ impl X86Raw16Backend {
                 self.asm.push_str("  xor ah, ah\n");
                 Ok(())
             }
-            "x86PokeFar" => {
+            "pokeFar" => {
                 if args.len() != 3 {
-                    return Err(anyhow!("x86PokeFar expects 3 arguments"));
+                    return Err(anyhow!("x86bin.pokeFar expects 3 arguments"));
                 }
                 self.emit_expr_to_reg(&args[0], "cx")?;
                 self.emit_expr_to_reg(&args[1], "bx")?;
@@ -981,9 +1021,9 @@ impl X86Raw16Backend {
                 self.asm.push_str("  pop es\n");
                 Ok(())
             }
-            "x86FarJump" => {
+            "farJump" => {
                 if args.len() != 2 {
-                    return Err(anyhow!("x86FarJump expects (seg, off)"));
+                    return Err(anyhow!("x86bin.farJump expects (seg, off)"));
                 }
                 let seg = literal_u16(&args[0]);
                 let off = literal_u16(&args[1]);
@@ -1000,7 +1040,7 @@ impl X86Raw16Backend {
                 }
                 Ok(())
             }
-            "x86SetSegments" => {
+            "setSegments" => {
                 // Single-instruction pair that loads DS and ES from one value.
                 // Note: changing DS invalidates subsequent access to TS local
                 // variables (which are DS-relative). Only safe at boundaries
@@ -1008,24 +1048,24 @@ impl X86Raw16Backend {
                 // context switch, or right after entering from boot when DS may
                 // be undefined and you want to reset it to the kernel segment).
                 if args.len() != 1 {
-                    return Err(anyhow!("x86SetSegments expects (seg)"));
+                    return Err(anyhow!("x86bin.setSegments expects (seg)"));
                 }
                 self.emit_expr_to_reg(&args[0], "ax")?;
                 self.asm.push_str("  mov ds, ax\n");
                 self.asm.push_str("  mov es, ax\n");
                 Ok(())
             }
-            "x86Hlt" => {
+            "hlt" => {
                 if !args.is_empty() {
-                    return Err(anyhow!("x86Hlt expects no arguments"));
+                    return Err(anyhow!("x86bin.hlt expects no arguments"));
                 }
                 self.asm.push_str("  hlt\n");
                 Ok(())
             }
-            "x86LabelOffset" => {
+            "labelOffset" => {
                 let Some(perry_hir::Expr::String(label)) = args.first() else {
                     return Err(anyhow!(
-                        "x86LabelOffset expects one string literal argument"
+                        "x86bin.labelOffset expects one string literal argument"
                     ));
                 };
                 validate_x86_label(label)?;
@@ -1033,16 +1073,16 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov ax, offset {label}\n"));
                 Ok(())
             }
-            "x86Trampoline" => {
+            "trampoline" => {
                 let Some(perry_hir::Expr::String(label)) = args.first() else {
                     return Err(anyhow!(
-                        "x86Trampoline expects (labelName: string, body: string)"
+                        "x86bin.trampoline expects (labelName: string, body: string)"
                     ));
                 };
                 validate_x86_label(label)?;
                 let Some(perry_hir::Expr::String(body)) = args.get(1) else {
                     return Err(anyhow!(
-                        "x86Trampoline expects (labelName: string, body: string)"
+                        "x86bin.trampoline expects (labelName: string, body: string)"
                     ));
                 };
                 let mut block = format!("{label}:\n");
@@ -1054,19 +1094,19 @@ impl X86Raw16Backend {
                 self.trampolines.push(block);
                 Ok(())
             }
-            "x86Cli" => {
+            "cli" => {
                 self.asm.push_str("  cli\n");
                 Ok(())
             }
-            "x86Sti" => {
+            "sti" => {
                 self.asm.push_str("  sti\n");
                 Ok(())
             }
-            "x86Bytes" => {
+            "bytes" => {
                 let mut bytes = Vec::with_capacity(args.len());
                 for arg in args {
                     bytes.push(literal_u8(arg).ok_or_else(|| {
-                        anyhow!("x86Bytes expects 0..255 integer literal arguments")
+                        anyhow!("x86bin.bytes expects 0..255 integer literal arguments")
                     })?);
                 }
                 let label = self.add_raw_bytes(&bytes);
@@ -1074,9 +1114,9 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov ax, offset {label}\n"));
                 Ok(())
             }
-            "x86Cstr" => {
+            "cstr" => {
                 let Some(perry_hir::Expr::String(s)) = args.first() else {
-                    return Err(anyhow!("x86Cstr expects one string literal argument"));
+                    return Err(anyhow!("x86bin.cstr expects one string literal argument"));
                 };
                 let mut bytes = s.as_bytes().to_vec();
                 bytes.push(0);
@@ -1085,9 +1125,9 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov ax, offset {label}\n"));
                 Ok(())
             }
-            "x86Dstr" => {
+            "dstr" => {
                 let Some(perry_hir::Expr::String(s)) = args.first() else {
-                    return Err(anyhow!("x86Dstr expects one string literal argument"));
+                    return Err(anyhow!("x86bin.dstr expects one string literal argument"));
                 };
                 let mut bytes = s.as_bytes().to_vec();
                 bytes.push(0x24);
@@ -1096,25 +1136,25 @@ impl X86Raw16Backend {
                     .push_str(&format!("  mov ax, offset {label}\n"));
                 Ok(())
             }
-            "x86InB" => {
+            "inB" => {
                 if args.len() != 1 {
-                    return Err(anyhow!("x86InB expects (port)"));
+                    return Err(anyhow!("x86bin.inB expects (port)"));
                 }
                 self.emit_expr_to_reg(&args[0], "dx")?;
                 self.asm.push_str("  in al, dx\n");
                 self.asm.push_str("  xor ah, ah\n");
                 Ok(())
             }
-            "x86OutB" => {
+            "outB" => {
                 if args.len() != 2 {
-                    return Err(anyhow!("x86OutB expects (port, value)"));
+                    return Err(anyhow!("x86bin.outB expects (port, value)"));
                 }
                 self.emit_expr_to_reg(&args[0], "dx")?;
                 self.emit_expr_to_reg(&args[1], "ax")?;
                 self.asm.push_str("  out dx, al\n");
                 Ok(())
             }
-            _ => Err(anyhow!("unknown x86 raw backend primitive: {method}")),
+            _ => Err(anyhow!("unknown x86bin method: {method}")),
         }
     }
 

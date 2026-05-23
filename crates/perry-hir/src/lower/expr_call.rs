@@ -1551,6 +1551,52 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                     if let Some((module_name, _imported_method)) =
                         ctx.lookup_native_module(&obj_name)
                     {
+                        // x86bin.interrupt(...) is the only x86bin method
+                        // that needs a special HIR shape — the variadic
+                        // INT-number-plus-7-registers signature lowers to
+                        // the dedicated Expr::X86Interrupt variant so the
+                        // x86-freestanding backend can bake the INT number
+                        // into the immediate of the emitted `int 0xNN`.
+                        if module_name == "x86bin" {
+                            if let ast::MemberProp::Ident(method_ident) = &member.prop {
+                                if method_ident.sym.as_ref() == "interrupt" {
+                                    if args.len() != 7 && args.len() != 8 {
+                                        return Err(anyhow!(
+                                            "x86bin.interrupt expects 7 arguments (intNo, ax, bx, cx, dx, si, di) or 8 (… plus es)"
+                                        ));
+                                    }
+                                    let int_no = match &args[0] {
+                                        Expr::Integer(n) if (0..=255).contains(n) => *n as u8,
+                                        Expr::Number(n)
+                                            if n.fract() == 0.0
+                                                && (0.0..=255.0).contains(n) =>
+                                        {
+                                            *n as u8
+                                        }
+                                        _ => {
+                                            return Err(anyhow!(
+                                                "x86bin.interrupt's interrupt number must be a 0..255 integer literal"
+                                            ))
+                                        }
+                                    };
+                                    let es = if args.len() == 8 {
+                                        Some(Box::new(args[7].clone()))
+                                    } else {
+                                        None
+                                    };
+                                    return Ok(Expr::X86Interrupt {
+                                        int_no,
+                                        ax: Box::new(args[1].clone()),
+                                        bx: Box::new(args[2].clone()),
+                                        cx: Box::new(args[3].clone()),
+                                        dx: Box::new(args[4].clone()),
+                                        si: Box::new(args[5].clone()),
+                                        di: Box::new(args[6].clone()),
+                                        es,
+                                    });
+                                }
+                            }
+                        }
                         // Skip modules handled specifically below (path, fs, child_process, etc.)
                         // `net` used to be in this list back when its method calls
                         // were short-circuited into `Expr::NetCreateConnection` etc.
@@ -6043,73 +6089,6 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
                         class_name: None,
                         object: None,
                         method: method_name.to_string(),
-                        args,
-                    });
-                }
-
-                if func_name == "x86Interrupt" {
-                    if args.len() != 7 && args.len() != 8 {
-                        return Err(anyhow::anyhow!(
-                            "x86Interrupt expects 7 arguments (intNo, ax, bx, cx, dx, si, di) or 8 (… plus es)"
-                        ));
-                    }
-                    let int_no = match &args[0] {
-                        Expr::Integer(n) if (0..=255).contains(n) => *n as u8,
-                        Expr::Number(n) if n.fract() == 0.0 && (0.0..=255.0).contains(n) => {
-                            *n as u8
-                        }
-                        _ => {
-                            return Err(anyhow::anyhow!(
-                                "x86Interrupt's interrupt number must be a 0..255 integer literal"
-                            ))
-                        }
-                    };
-                    let es = if args.len() == 8 {
-                        Some(Box::new(args[7].clone()))
-                    } else {
-                        None
-                    };
-                    return Ok(Expr::X86Interrupt {
-                        int_no,
-                        ax: Box::new(args[1].clone()),
-                        bx: Box::new(args[2].clone()),
-                        cx: Box::new(args[3].clone()),
-                        dx: Box::new(args[4].clone()),
-                        si: Box::new(args[5].clone()),
-                        di: Box::new(args[6].clone()),
-                        es,
-                    });
-                }
-
-                if matches!(
-                    func_name,
-                    "x86Asm"
-                        | "x86Label"
-                        | "x86Jump"
-                        | "x86PeekByte"
-                        | "x86PokeByte"
-                        | "x86PeekWord"
-                        | "x86PokeWord"
-                        | "x86PeekFar"
-                        | "x86PokeFar"
-                        | "x86FarJump"
-                        | "x86SetSegments"
-                        | "x86Cli"
-                        | "x86Sti"
-                        | "x86Hlt"
-                        | "x86InB"
-                        | "x86OutB"
-                        | "x86Bytes"
-                        | "x86Cstr"
-                        | "x86Dstr"
-                        | "x86LabelOffset"
-                        | "x86Trampoline"
-                ) {
-                    return Ok(Expr::NativeMethodCall {
-                        module: "__x86_raw".to_string(),
-                        class_name: None,
-                        object: None,
-                        method: func_name.to_string(),
                         args,
                     });
                 }

@@ -98,6 +98,7 @@ pub const NATIVE_MODULES: &[&str] = &[
     "perry/media",
     "perry/background",
     "ts-os",
+    "x86bin",
     "redis",
     "rate-limiter-flexible",
     "fetch",
@@ -126,6 +127,7 @@ pub const RUNTIME_ONLY_MODULES: &[&str] = &[
     "perry/background",
     "tty",
     "ts-os",
+    "x86bin",
 ];
 
 const fn method(
